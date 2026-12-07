@@ -1,0 +1,18 @@
+[package]
+name = "miryn-ssh"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+portable-pty.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+miryn-proto.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true

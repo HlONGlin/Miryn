@@ -1,0 +1,6 @@
+<resources>
+    <string name="app_name">"Miryn"</string>
+    <string name="main_activity_title">"Miryn"</string>
+    <string name="accessibility_label">Miryn 远程控制</string>
+    <string name="accessibility_description">允许已通过 Miryn 认证的远端会话在此设备上执行触控和系统导航。可在系统设置中随时关闭。</string>
+</resources>

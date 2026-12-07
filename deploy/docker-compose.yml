@@ -1,0 +1,41 @@
+services:
+  miryn-node:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      args:
+        INSTALL_EASYTIER: "false"
+    container_name: miryn-node
+    restart: unless-stopped
+    ports:
+      - "8787:8787/tcp"
+      - "14433:14433/udp"
+      - "11010:11010/tcp"
+      - "11010:11010/udp"
+      - "11011:11011/tcp"
+    environment:
+      MIRYN_HTTP_BIND: "0.0.0.0:8787"
+      MIRYN_QUIC_BIND: "0.0.0.0:14433"
+      MIRYN_DB_URL: "sqlite:///data/miryn.db?mode=rwc"
+      MIRYN_NODE_NAME: "${MIRYN_NODE_NAME:-miryn-primary}"
+      MIRYN_SECRET: "${MIRYN_SECRET:-replace-with-strong-random-secret}"
+      MIRYN_API_TOKEN: "${MIRYN_API_TOKEN:-}"
+      MIRYN_PUBLIC_QUIC_ADDR: "${MIRYN_PUBLIC_QUIC_ADDR:-127.0.0.1:14433}"
+      MIRYN_CONTROL_URL: "${MIRYN_CONTROL_URL:-http://127.0.0.1:8787}"
+      MIRYN_EASYTIER_PEER: "${MIRYN_EASYTIER_PEER:-}"
+      MIRYN_EASYTIER_WS_PORT: "${MIRYN_EASYTIER_WS_PORT:-11011}"
+      MIRYN_ENABLE_EASYTIER: "${MIRYN_ENABLE_EASYTIER:-false}"
+      MIRYN_EASYTIER_NETWORK: "${MIRYN_EASYTIER_NETWORK:-miryn-mesh}"
+      MIRYN_EASYTIER_SECRET: "${MIRYN_EASYTIER_SECRET:-replace-with-mesh-secret}"
+      RUST_LOG: "miryn_server=info"
+    volumes:
+      - miryn_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8787/health"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+volumes:
+  miryn_data:

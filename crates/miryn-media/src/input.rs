@@ -1,0 +1,540 @@
+use anyhow::Result;
+use miryn_proto::InputEvent;
+use std::sync::Mutex;
+
+pub trait InputInjector: Send + Sync {
+    fn inject(&self, event: &InputEvent) -> Result<()>;
+}
+
+#[derive(Default)]
+pub struct MockInputInjector {
+    events: Mutex<Vec<InputEvent>>,
+}
+
+impl MockInputInjector {
+    pub fn events(&self) -> Vec<InputEvent> {
+        self.events
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+}
+
+impl InputInjector for MockInputInjector {
+    fn inject(&self, event: &InputEvent) -> Result<()> {
+        self.events
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(event.clone());
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod windows_input {
+    use super::*;
+    use anyhow::{anyhow, ensure};
+    use miryn_proto::MouseButton;
+    use windows::Win32::UI::{
+        Input::KeyboardAndMouse::*,
+        WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN},
+    };
+
+    #[derive(Default)]
+    pub struct SendInputInjector {
+        serialized: Mutex<()>,
+    }
+
+    impl SendInputInjector {
+        pub fn move_cursor_to(&self, x: i32, y: i32) -> Result<()> {
+            let _guard = self
+                .serialized
+                .lock()
+                .map_err(|_| anyhow!("SendInput lock poisoned"))?;
+            unsafe { windows::Win32::UI::WindowsAndMessaging::SetCursorPos(x, y) }?;
+            Ok(())
+        }
+    }
+
+    impl InputInjector for SendInputInjector {
+        fn inject(&self, event: &InputEvent) -> Result<()> {
+            let _guard = self
+                .serialized
+                .lock()
+                .map_err(|_| anyhow!("SendInput lock poisoned"))?;
+            let mut inputs = Vec::with_capacity(9);
+            match *event {
+                InputEvent::MouseMove { x, y, normalized } => {
+                    let (x, y) = if normalized {
+                        (x.clamp(0, 65535), y.clamp(0, 65535))
+                    } else {
+                        let width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+                        let height = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+                        (normalize(x, width), normalize(y, height))
+                    };
+                    inputs.push(mouse(MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE, x, y, 0));
+                }
+                InputEvent::MouseButton { button, pressed } => {
+                    let (down, up, data) = match button {
+                        MouseButton::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0),
+                        MouseButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 0),
+                        MouseButton::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, 0),
+                        MouseButton::Back => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, 1),
+                        MouseButton::Forward => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, 2),
+                    };
+                    inputs.push(mouse(if pressed { down } else { up }, 0, 0, data));
+                }
+                InputEvent::MouseWheel { dx, dy } => {
+                    if dx != 0 {
+                        inputs.push(mouse(MOUSEEVENTF_HWHEEL, 0, 0, dx as u32));
+                    }
+                    if dy != 0 {
+                        inputs.push(mouse(MOUSEEVENTF_WHEEL, 0, 0, dy as u32));
+                    }
+                }
+                InputEvent::Key {
+                    ref code,
+                    pressed,
+                    ctrl,
+                    alt,
+                    shift,
+                    meta,
+                } => {
+                    let vk =
+                        virtual_key(code).ok_or_else(|| anyhow!("unsupported DOM key {code:?}"))?;
+                    let modifiers = [
+                        (ctrl, VK_CONTROL, VK_LCONTROL, VK_RCONTROL),
+                        (alt, VK_MENU, VK_LMENU, VK_RMENU),
+                        (shift, VK_SHIFT, VK_LSHIFT, VK_RSHIFT),
+                        (meta, VK_LWIN, VK_LWIN, VK_RWIN),
+                    ];
+                    let temporary: Vec<_> = modifiers
+                        .into_iter()
+                        .filter(|&(enabled, general, left, right)| {
+                            enabled
+                                && vk != left
+                                && vk != right
+                                && unsafe { GetAsyncKeyState(i32::from(general.0)) } >= 0
+                                && unsafe { GetAsyncKeyState(i32::from(right.0)) } >= 0
+                        })
+                        .map(|(_, _, left, _)| left)
+                        .collect();
+                    inputs.extend(temporary.iter().map(|&key| keyboard(key, true, false)));
+                    inputs.push(keyboard(vk, pressed, code == "NumpadEnter"));
+                    inputs.extend(
+                        temporary
+                            .iter()
+                            .rev()
+                            .map(|&key| keyboard(key, false, false)),
+                    );
+                }
+            }
+            if !inputs.is_empty() {
+                let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+                ensure!(
+                    sent as usize == inputs.len(),
+                    "SendInput inserted {sent}/{} events",
+                    inputs.len()
+                );
+            }
+            Ok(())
+        }
+    }
+
+    fn normalize(pixel: i32, size: i32) -> i32 {
+        let last = size.saturating_sub(1).max(1);
+        (i64::from(pixel.clamp(0, last)) * 65535 / i64::from(last)) as i32
+    }
+
+    fn mouse(flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32, data: u32) -> INPUT {
+        INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx,
+                    dy,
+                    mouseData: data,
+                    dwFlags: flags,
+                    ..Default::default()
+                },
+            },
+        }
+    }
+
+    fn keyboard(key: VIRTUAL_KEY, pressed: bool, extended: bool) -> INPUT {
+        let mut flags = if pressed {
+            KEYBD_EVENT_FLAGS(0)
+        } else {
+            KEYEVENTF_KEYUP
+        };
+        if extended
+            || matches!(
+                key,
+                VK_RCONTROL
+                    | VK_RMENU
+                    | VK_LEFT
+                    | VK_RIGHT
+                    | VK_UP
+                    | VK_DOWN
+                    | VK_HOME
+                    | VK_END
+                    | VK_PRIOR
+                    | VK_NEXT
+                    | VK_INSERT
+                    | VK_DELETE
+                    | VK_LWIN
+                    | VK_RWIN
+                    | VK_APPS
+                    | VK_DIVIDE
+                    | VK_NUMLOCK
+                    | VK_SNAPSHOT
+            )
+        {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: key,
+                    dwFlags: flags,
+                    ..Default::default()
+                },
+            },
+        }
+    }
+
+    pub fn virtual_key(code: &str) -> Option<VIRTUAL_KEY> {
+        match code.as_bytes() {
+            [b'K', b'e', b'y', letter @ b'A'..=b'Z'] => {
+                return Some(VIRTUAL_KEY(u16::from(*letter)))
+            }
+            [b'D', b'i', b'g', b'i', b't', digit @ b'0'..=b'9'] => {
+                return Some(VIRTUAL_KEY(u16::from(*digit)))
+            }
+            [b'N', b'u', b'm', b'p', b'a', b'd', digit @ b'0'..=b'9'] => {
+                return Some(VIRTUAL_KEY(VK_NUMPAD0.0 + u16::from(*digit - b'0')));
+            }
+            _ => {}
+        }
+        if let Some(n) = code
+            .strip_prefix('F')
+            .and_then(|suffix| suffix.parse::<u16>().ok())
+            .filter(|n| (1..=24).contains(n))
+        {
+            return Some(VIRTUAL_KEY(VK_F1.0 + n - 1));
+        }
+        Some(match code {
+            "Backspace" => VK_BACK,
+            "Tab" => VK_TAB,
+            "Enter" | "NumpadEnter" => VK_RETURN,
+            "Escape" => VK_ESCAPE,
+            "Space" => VK_SPACE,
+            "PageUp" => VK_PRIOR,
+            "PageDown" => VK_NEXT,
+            "End" => VK_END,
+            "Home" => VK_HOME,
+            "ArrowLeft" => VK_LEFT,
+            "ArrowUp" => VK_UP,
+            "ArrowRight" => VK_RIGHT,
+            "ArrowDown" => VK_DOWN,
+            "Insert" => VK_INSERT,
+            "Delete" => VK_DELETE,
+            "ShiftLeft" => VK_LSHIFT,
+            "ShiftRight" => VK_RSHIFT,
+            "ControlLeft" => VK_LCONTROL,
+            "ControlRight" => VK_RCONTROL,
+            "AltLeft" => VK_LMENU,
+            "AltRight" => VK_RMENU,
+            "MetaLeft" => VK_LWIN,
+            "MetaRight" => VK_RWIN,
+            "CapsLock" => VK_CAPITAL,
+            "NumLock" => VK_NUMLOCK,
+            "ScrollLock" => VK_SCROLL,
+            "PrintScreen" => VK_SNAPSHOT,
+            "Pause" => VK_PAUSE,
+            "ContextMenu" => VK_APPS,
+            "Minus" => VK_OEM_MINUS,
+            "Equal" => VK_OEM_PLUS,
+            "BracketLeft" => VK_OEM_4,
+            "BracketRight" => VK_OEM_6,
+            "Backslash" => VK_OEM_5,
+            "Semicolon" => VK_OEM_1,
+            "Quote" => VK_OEM_7,
+            "Backquote" => VK_OEM_3,
+            "Comma" => VK_OEM_COMMA,
+            "Period" => VK_OEM_PERIOD,
+            "Slash" => VK_OEM_2,
+            "IntlBackslash" => VK_OEM_102,
+            "NumpadAdd" => VK_ADD,
+            "NumpadSubtract" => VK_SUBTRACT,
+            "NumpadMultiply" => VK_MULTIPLY,
+            "NumpadDivide" => VK_DIVIDE,
+            "NumpadDecimal" => VK_DECIMAL,
+            _ => return None,
+        })
+    }
+
+    /// Session 0 hosts services. A SYSTEM service uses a broker in the
+    /// interactive user's session for input because SendInput is session-local.
+    pub fn detect_elevated_service_mode() -> bool {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcessId() -> u32;
+            fn ProcessIdToSessionId(pid: u32, session_id: *mut u32) -> i32;
+        }
+
+        let mut session_id = u32::MAX;
+        unsafe {
+            ProcessIdToSessionId(GetCurrentProcessId(), &mut session_id) != 0 && session_id == 0
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub use windows_input::{detect_elevated_service_mode, virtual_key, SendInputInjector};
+
+#[cfg(target_os = "linux")]
+mod linux_input {
+    use super::*;
+    use anyhow::{anyhow, ensure, Context};
+    use miryn_proto::{MouseButton, PlatformKind};
+    use std::{collections::HashSet, process::Command};
+
+    pub struct LinuxInputInjector {
+        backend: Box<dyn InputInjector>,
+    }
+
+    impl LinuxInputInjector {
+        pub fn x11() -> Result<Self> {
+            ensure!(
+                std::env::var_os("DISPLAY").is_some_and(|display| !display.is_empty()),
+                "DISPLAY is unset"
+            );
+            Ok(Self {
+                backend: Box::new(XTestInjector::default()),
+            })
+        }
+
+        /// An authorized Wayland session can provide a libei or uinput adapter.
+        pub fn with_libei_or_uinput(backend: Box<dyn InputInjector>) -> Self {
+            Self { backend }
+        }
+
+        pub fn for_session(wayland_backend: Option<Box<dyn InputInjector>>) -> Result<Self> {
+            match crate::detect_platform() {
+                PlatformKind::LinuxX11 => Self::x11(),
+                PlatformKind::LinuxWayland => wayland_backend
+                    .map(Self::with_libei_or_uinput)
+                    .context("Wayland input requires an authorized libei or uinput backend"),
+                _ => Err(anyhow!("no Linux desktop input session")),
+            }
+        }
+    }
+
+    impl InputInjector for LinuxInputInjector {
+        fn inject(&self, event: &InputEvent) -> Result<()> {
+            self.backend.inject(event)
+        }
+    }
+
+    #[derive(Default)]
+    struct XTestInjector {
+        pressed_keys: Mutex<HashSet<String>>,
+    }
+
+    impl InputInjector for XTestInjector {
+        fn inject(&self, event: &InputEvent) -> Result<()> {
+            let mut pressed_keys = self
+                .pressed_keys
+                .lock()
+                .map_err(|_| anyhow!("XTest lock poisoned"))?;
+            let mut command = Command::new("xdotool");
+            let mut key_change = None;
+            match *event {
+                InputEvent::MouseMove {
+                    mut x,
+                    mut y,
+                    normalized,
+                } => {
+                    if normalized {
+                        let output = Command::new("xdotool")
+                            .arg("getdisplaygeometry")
+                            .output()
+                            .context("query X11 geometry with xdotool")?;
+                        ensure!(
+                            output.status.success(),
+                            "xdotool could not query display geometry"
+                        );
+                        let geometry = std::str::from_utf8(&output.stdout)?;
+                        let mut dimensions = geometry.split_whitespace().map(str::parse::<u32>);
+                        let width = dimensions.next().context("missing X11 width")??;
+                        let height = dimensions.next().context("missing X11 height")??;
+                        x = (i64::from(x.clamp(0, 65535)) * i64::from(width.saturating_sub(1))
+                            / 65535) as i32;
+                        y = (i64::from(y.clamp(0, 65535)) * i64::from(height.saturating_sub(1))
+                            / 65535) as i32;
+                    }
+                    command.args(["mousemove", "--", &x.to_string(), &y.to_string()]);
+                }
+                InputEvent::MouseButton { button, pressed } => {
+                    let button = match button {
+                        MouseButton::Left => "1",
+                        MouseButton::Middle => "2",
+                        MouseButton::Right => "3",
+                        MouseButton::Back => "8",
+                        MouseButton::Forward => "9",
+                    };
+                    command.args([if pressed { "mousedown" } else { "mouseup" }, button]);
+                }
+                InputEvent::MouseWheel { dx, dy } => {
+                    for (delta, negative, positive) in [(dx, "6", "7"), (dy, "5", "4")] {
+                        if delta != 0 {
+                            let steps = delta.unsigned_abs().div_ceil(120).min(32);
+                            command.args([
+                                "click",
+                                "--delay",
+                                "0",
+                                "--repeat",
+                                &steps.to_string(),
+                                if delta > 0 { positive } else { negative },
+                            ]);
+                        }
+                    }
+                    if dx == 0 && dy == 0 {
+                        return Ok(());
+                    }
+                }
+                InputEvent::Key {
+                    ref code,
+                    pressed,
+                    ctrl,
+                    alt,
+                    shift,
+                    meta,
+                } => {
+                    let key =
+                        x11_keysym(code).ok_or_else(|| anyhow!("unsupported DOM key {code:?}"))?;
+                    let temporary: Vec<_> = [
+                        (ctrl, "Control_L", "Control_R"),
+                        (alt, "Alt_L", "Alt_R"),
+                        (shift, "Shift_L", "Shift_R"),
+                        (meta, "Super_L", "Super_R"),
+                    ]
+                    .into_iter()
+                    .filter(|&(active, left, right)| {
+                        active
+                            && key != left
+                            && key != right
+                            && !pressed_keys.contains(left)
+                            && !pressed_keys.contains(right)
+                    })
+                    .map(|(_, left, _)| left)
+                    .collect();
+                    for modifier in &temporary {
+                        command.args(["keydown", modifier]);
+                    }
+                    command.args([if pressed { "keydown" } else { "keyup" }, &key]);
+                    for modifier in temporary.into_iter().rev() {
+                        command.args(["keyup", modifier]);
+                    }
+                    key_change = Some((key, pressed));
+                }
+            }
+            let output = command
+                .output()
+                .context("inject XTest event with xdotool")?;
+            ensure!(
+                output.status.success(),
+                "XTest input failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            if let Some((key, pressed)) = key_change {
+                if pressed {
+                    pressed_keys.insert(key);
+                } else {
+                    pressed_keys.remove(&key);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    pub fn x11_keysym(code: &str) -> Option<String> {
+        match code.as_bytes() {
+            [b'K', b'e', b'y', letter @ b'A'..=b'Z'] => {
+                return Some(char::from(letter.to_ascii_lowercase()).to_string())
+            }
+            [b'D', b'i', b'g', b'i', b't', digit @ b'0'..=b'9'] => {
+                return Some(char::from(*digit).to_string())
+            }
+            [b'N', b'u', b'm', b'p', b'a', b'd', digit @ b'0'..=b'9'] => {
+                return Some(format!("KP_{}", char::from(*digit)))
+            }
+            _ => {}
+        }
+        if code
+            .strip_prefix('F')
+            .and_then(|suffix| suffix.parse::<u8>().ok())
+            .is_some_and(|n| (1..=24).contains(&n))
+        {
+            return Some(code.to_owned());
+        }
+        Some(
+            match code {
+                "Backspace" => "BackSpace",
+                "Tab" => "Tab",
+                "Enter" => "Return",
+                "NumpadEnter" => "KP_Enter",
+                "Escape" => "Escape",
+                "Space" => "space",
+                "PageUp" => "Prior",
+                "PageDown" => "Next",
+                "End" => "End",
+                "Home" => "Home",
+                "ArrowLeft" => "Left",
+                "ArrowUp" => "Up",
+                "ArrowRight" => "Right",
+                "ArrowDown" => "Down",
+                "Insert" => "Insert",
+                "Delete" => "Delete",
+                "ShiftLeft" => "Shift_L",
+                "ShiftRight" => "Shift_R",
+                "ControlLeft" => "Control_L",
+                "ControlRight" => "Control_R",
+                "AltLeft" => "Alt_L",
+                "AltRight" => "Alt_R",
+                "MetaLeft" => "Super_L",
+                "MetaRight" => "Super_R",
+                "CapsLock" => "Caps_Lock",
+                "NumLock" => "Num_Lock",
+                "ScrollLock" => "Scroll_Lock",
+                "PrintScreen" => "Print",
+                "Pause" => "Pause",
+                "ContextMenu" => "Menu",
+                "Minus" => "minus",
+                "Equal" => "equal",
+                "BracketLeft" => "bracketleft",
+                "BracketRight" => "bracketright",
+                "Backslash" => "backslash",
+                "Semicolon" => "semicolon",
+                "Quote" => "apostrophe",
+                "Backquote" => "grave",
+                "Comma" => "comma",
+                "Period" => "period",
+                "Slash" => "slash",
+                "IntlBackslash" => "less",
+                "NumpadAdd" => "KP_Add",
+                "NumpadSubtract" => "KP_Subtract",
+                "NumpadMultiply" => "KP_Multiply",
+                "NumpadDivide" => "KP_Divide",
+                "NumpadDecimal" => "KP_Decimal",
+                _ => return None,
+            }
+            .to_owned(),
+        )
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub use linux_input::{x11_keysym, LinuxInputInjector};

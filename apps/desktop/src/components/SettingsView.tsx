@@ -1,0 +1,267 @@
+import { useEffect, useState } from 'react';
+import { ChevronRight, Cpu, FolderOpen, Monitor, Network, Palette, RotateCcw, Sun } from 'lucide-react';
+import { bridge, errorText, isAndroid, isNative, type Chrome, type FileTransferDirInfo, type MeshKind } from '../lib/tauriBridge';
+import { meshLabels, useMirynStore } from '../stores/useMirynStore';
+import { MirynLogo } from './MirynLogo';
+import { MobileSettingGroup, MobileSettingRow, SettingsEnhancements } from './SettingsEnhancements';
+import { FileTransferDirectorySheet } from './FileTransferDirectorySheet';
+
+export function Switch({ on, label, onClick }: { on: boolean; label: string; onClick: () => void }) {
+  return <button type="button" role="switch" aria-checked={on} aria-label={label} className={on ? 'switch on' : 'switch'} onClick={onClick} />;
+}
+
+export function EcoSwitch({ kind }: { kind: MeshKind }) {
+  const on = useMirynStore((state) => state.eco[kind]);
+  return <Switch on={on} label={meshLabels[kind] + ' 联动'} onClick={() => void useMirynStore.getState().toggleMesh(kind)} />;
+}
+
+export function SettingsView() {
+  const { chrome, theme, toggleTheme, prefs, togglePref, notify, importWireGuard } = useMirynStore();
+  const [conf, setConf] = useState('');
+  const [importing, setImporting] = useState(false);
+  const [importError, setImportError] = useState('');
+  const [transferDir, setTransferDir] = useState<FileTransferDirInfo | null>(null);
+  const [dirBusy, setDirBusy] = useState(false);
+  const [dirSheet, setDirSheet] = useState(false);
+
+  useEffect(() => {
+    void bridge.getFileTransferDir().then(setTransferDir).catch(() => {});
+  }, []);
+
+  async function pickTransferDir() {
+    if (isAndroid) { setDirSheet(true); return; }
+    setDirBusy(true);
+    try {
+      const updated = await bridge.pickFileTransferDir();
+      if (updated) {
+        setTransferDir(updated);
+        notify(`文件快传目录已更新为 ${updated.dir}`);
+      }
+    } catch (error) { notify(errorText(error)); }
+    finally { setDirBusy(false); }
+  }
+
+  async function resetTransferDir() {
+    setDirBusy(true);
+    try {
+      const updated = await bridge.setFileTransferDir(null);
+      setTransferDir(updated);
+      notify(`已恢复默认快传目录 · ${updated.dir}`);
+    } catch (error) { notify(errorText(error)); }
+    finally { setDirBusy(false); }
+  }
+
+  async function openTransferDir() {
+    try {
+      await bridge.openFileTransferDir();
+      if (isAndroid) notify('已复制目录路径，可粘贴到文件管理器');
+    } catch (error) { notify(errorText(error)); }
+  }
+  async function submitWireGuard() {
+    setImporting(true);
+    setImportError('');
+    try {
+      const peers = await importWireGuard(conf);
+      setConf('');
+      notify(`WireGuard 已启用 · ${peers} 个对等节点`);
+    } catch (error) { setImportError(errorText(error)); }
+    finally { setImporting(false); }
+  }
+  function setChrome(chrome: Chrome) {
+    useMirynStore.setState({ chrome });
+    notify(`窗口样式已切换为 ${chrome === 'windows' ? 'Windows 11' : 'Linux GNOME'}`);
+  }
+  if (isAndroid) return <section className="view active android-page android-settings" id="view-settings">
+    <MobileSettingGroup title="外观与显示">
+      <MobileSettingRow icon={Sun} title="应用配色" description="深色适合 OLED 屏幕">
+        <div className="seg android-theme-seg" role="group" aria-label="应用配色">
+          {(['light', 'dark'] as const).map((mode) => <button key={mode} type="button"
+            className={theme === mode ? 'seg-btn active' : 'seg-btn'} aria-pressed={theme === mode}
+            onClick={() => { if (theme !== mode) toggleTheme(); }}>{mode === 'light' ? '浅色' : '深色'}</button>)}
+        </div>
+      </MobileSettingRow>
+    </MobileSettingGroup>
+    <MobileSettingGroup title="文件快传">
+      <MobileSettingRow icon={FolderOpen} title="接收与下载目录" description={transferDir?.isDefault ? '默认目录' : undefined}>
+        <button type="button" className="btn btn-secondary" onClick={() => void pickTransferDir()}>修改目录</button>
+      </MobileSettingRow>
+      <div className="android-setting-folder">
+        <code>{transferDir?.dir ?? '正在读取…'}</code>
+        <div className="workbench-actions">
+          <button type="button" className="btn btn-secondary" disabled={!transferDir || dirBusy}
+            onClick={() => void openTransferDir()}>复制路径</button>
+          {transferDir && !transferDir.isDefault && <button type="button" className="btn btn-secondary" disabled={dirBusy}
+            onClick={() => void resetTransferDir()}>恢复默认</button>}
+        </div>
+      </div>
+    </MobileSettingGroup>
+    <SettingsEnhancements mobile quality={<MobileSettingGroup title="画质与编码偏好">
+      <MobileSettingRow icon={Cpu} title="优先硬件编解码" description="优先使用设备的硬件加速">
+        <Switch on={prefs.hwcodec} label="优先硬件编解码" onClick={() => void togglePref('hwcodec')} />
+      </MobileSettingRow>
+      <MobileSettingRow icon={Palette} title="YUV 4:4:4 锐利色彩" description="在带宽充足时保留文字细节">
+        <Switch on={prefs.yuv444} label="YUV 4:4:4" onClick={() => void togglePref('yuv444')} />
+      </MobileSettingRow>
+      <MobileSettingRow icon={Monitor} title="自适应虚拟屏" description="连接至支持的宿主时匹配屏幕尺寸">
+        <Switch on={prefs.vdd} label="自适应虚拟屏" onClick={() => void togglePref('vdd')} />
+      </MobileSettingRow>
+    </MobileSettingGroup>} network={<MobileSettingRow icon={Network} title="外部组网" description="管理 WireGuard 等组网联动">
+      <button type="button" className="btn btn-secondary" aria-label="打开组网配置"
+        onClick={() => useMirynStore.getState().openMeshWizard()}><ChevronRight size={18} /></button>
+    </MobileSettingRow>} />
+    {dirSheet && <FileTransferDirectorySheet onClose={() => setDirSheet(false)} onSaved={(info) => {
+      setTransferDir(info);
+      notify(`文件快传目录已更新 · ${info.dir}`);
+    }} />}
+  </section>;
+
+  return (
+    <section className="view active" id="view-settings">
+        <div>
+          <h2 className="section-title">{isAndroid ? '我的' : '偏好设置'}</h2>
+          {!isAndroid && <p className="section-sub">窗口外观风格、文件快传目录、外部组网生态与硬件编码策略</p>}
+        </div>
+
+        <div className="panel-card">
+          <div className="setting-row" style={{"padding":0,"border":"none"}}>
+            <div>
+              <div style={{"minWidth":0,"width":"100%"}}>
+                <div className="setting-title">文件快传目录</div>
+                <div className="setting-desc">本机接收远端上传的文件，以及从远端下载的文件，都会直接保存到此目录{isAndroid ? '（Miryn 应用文件夹）' : '（修改后立即生效）'}</div>
+                <div className="mono" style={{"marginTop":"6px","fontSize":"12px","opacity":0.88,"wordBreak":"break-all"}} title={transferDir?.dir ?? ''}>
+                  {transferDir?.dir ?? '正在读取…'}
+                </div>
+                <div style={{"display":"flex","gap":"6px","marginTop":"10px","flexWrap":"wrap"}}>
+                  {!isAndroid && <><button type="button" className="btn btn-primary" disabled={dirBusy} onClick={() => void pickTransferDir()}>
+                    选择目录
+                  </button>
+                  <button type="button" className="btn btn-secondary" disabled={dirBusy} onClick={() => void openTransferDir()}>
+                    <FolderOpen size={13} /> 打开
+                  </button></>}
+                  {transferDir && !transferDir.isDefault && <button type="button" className="btn btn-ghost" disabled={dirBusy} title={`恢复默认：${transferDir.defaultDir}`} onClick={() => void resetTransferDir()}>
+                    <RotateCcw size={13} /> 恢复默认
+                  </button>}
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {!isAndroid && <>
+        <div className="panel-card">
+          <div className="setting-row" style={{"padding":0,"border":"none"}}>
+            <div>
+              <div className="setting-title">窗口样式预览</div>
+              <div className="setting-desc">切换右上角原生窗口控制按钮风格（Windows 11 / Linux GNOME）</div>
+            </div>
+            <div className="seg" role="group" aria-label="窗口控制风格">
+              <button type="button" className={chrome === "windows" ? "seg-btn active" : "seg-btn"} data-set-chrome="windows" onClick={() => setChrome("windows")}>Windows 11</button>
+              <button type="button" className={chrome === "linux" ? "seg-btn active" : "seg-btn"} data-set-chrome="linux" onClick={() => setChrome("linux")}>Linux GNOME</button>
+            </div>
+          </div>
+        </div>
+
+        <div className="panel-card">
+          <div>
+            <div className="setting-title">16px 系统托盘图标实景预览</div>
+            <div className="setting-desc">检验切面棱柱图标在 Windows 11 任务栏与 Linux GNOME 顶栏下的极小尺寸锐度</div>
+          </div>
+
+          <div className="tray-preview-grid">
+            <div className="tray-mock win">
+              <span className="mono" style={{"opacity":0.75}}>Windows 11 任务栏</span>
+              <div className="tray-cluster">
+                <span className="tray-slot"><MirynLogo size={16} backed /></span>
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" style={{"opacity":0.75}}><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/></svg>
+                <span className="mono">19:03</span>
+              </div>
+            </div>
+
+            <div className="tray-mock gnome">
+              <span className="mono" style={{"color":"#A1A1AA"}}>Linux GNOME 顶栏</span>
+              <div className="tray-cluster">
+                <span className="tray-slot" style={{"background":"rgba(255,255,255,0.1)","borderColor":"rgba(255,255,255,0.16)"}}><MirynLogo size={16} backed /></span>
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" style={{"opacity":0.8}}><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/></svg>
+                <span className="mono">19:03</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        </>}
+        <div className="panel-card">
+          <div className="setting-title" style={{"marginBottom":"-4px"}}>外部组网生态联动开关</div>
+            <button type="button" className="quick-text-button" onClick={() => useMirynStore.getState().openMeshWizard()}>添加向导 →</button>
+          <div>
+            <div className="setting-row">
+              <div>
+                <div className="setting-title">Tailscale LocalAPI</div>
+                <div className="setting-desc">自动读取本机 Tailnet 在线节点并优先走虚拟 IP 直连</div>
+              </div>
+              <EcoSwitch kind="tailscale" />
+            </div>
+            <div className="setting-row">
+              <div>
+                <div className="setting-title">ZeroTier 9993 本地协同</div>
+                <div className="setting-desc">通过本地接口发现已加入的二层虚拟局域网设备</div>
+              </div>
+              <EcoSwitch kind="zerotier" />
+            </div>
+            <div className="setting-row">
+              <div>
+                <div className="setting-title">NetBird</div>
+                <div className="setting-desc">发现当前 NetBird 网络中的设备</div>
+              </div>
+              <EcoSwitch kind="netbird" />
+            </div>
+            <div className="setting-row">
+              <div>
+                <div className="setting-title">WireGuard 配置导入</div>
+                <div className="setting-desc">通过内置纯用户态协议栈加载标准 .conf 隧道</div>
+              </div>
+              <EcoSwitch kind="wireguard" />
+            </div>
+            {isNative && <details className="wireguard-import">
+              <summary>导入 .conf</summary>
+              <form className="credential-form" onSubmit={(event) => { event.preventDefault(); void submitWireGuard(); }}>
+                <textarea className="mono" aria-label="WireGuard .conf 内容" rows={6} spellCheck={false}
+                  value={conf} placeholder="[Interface]" onChange={(event) => setConf(event.target.value)} />
+                {importError && <span className="setting-desc" role="alert">{importError}</span>}
+                <button type="submit" className="btn btn-primary self-start" disabled={importing || !conf.trim()}>
+                  {importing ? '正在导入…' : '导入并启用'}
+                </button>
+              </form>
+            </details>}
+          </div>
+        </div>
+
+        <div className="panel-card">
+          <div className="setting-title" style={{"marginBottom":"-4px"}}>硬件编解码与画质默认选项</div>
+          <div>
+            <div className="setting-row">
+              <div>
+                <div className="setting-title">{isAndroid ? '优先硬件编解码' : '优先硬件编解码（NVENC / VA-API / QSV）'}</div>
+                <div className="setting-desc">显卡驱动异常时 100ms 内静默回落至软编，避免黑屏</div>
+              </div>
+              <Switch on={prefs.hwcodec} label="优先硬件编解码" onClick={() => void togglePref("hwcodec")} />
+            </div>
+            <div className="setting-row">
+              <div>
+                <div className="setting-title">默认开启 YUV 4:4:4 锐利文字</div>
+                <div className="setting-desc">直连高带宽下保持代码与细小字体边缘清晰无色偏</div>
+              </div>
+              <Switch on={prefs.yuv444} label="YUV 4:4:4" onClick={() => void togglePref("yuv444")} />
+            </div>
+            <div className="setting-row">
+              <div>
+                <div className="setting-title">连接时自动挂载自适应虚拟屏 (VDD)</div>
+                <div className="setting-desc">无显示器主机自动匹配控端分辨率，断开后自动销毁</div>
+              </div>
+              <Switch on={prefs.vdd} label="自适应虚拟屏" onClick={() => void togglePref("vdd")} />
+            </div>
+          </div>
+        </div>
+        <SettingsEnhancements />
+      </section>
+  );
+}

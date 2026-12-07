@@ -1,0 +1,432 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { bridge, errorText, isAndroid, isNative, type Device, type RemoteDisplay, type Telemetry } from '../lib/tauriBridge';
+import { useMobileDesktopInput, type TouchMode } from '../lib/useMobileDesktopInput';
+import { CompactDesktopControls, MobileDesktopControls } from './MobileDesktopControls';
+import { useRemoteInput } from '../lib/useRemoteInput';
+import { CanvasVideoRenderer, supportsWebCodecsH264 } from '../lib/videoRenderer';
+import { useMirynStore } from '../stores/useMirynStore';
+import { FileTransferPopover } from './FileTransferPopover';
+import { MacroKeyboardSidebar } from './MacroKeyboardSidebar';
+
+const ms = (value: number) => `${value.toFixed(1)} ms`;
+
+type Zoom = 'fit' | 'actual' | 'fullscreen';
+
+function EditorCode({ windows }: { windows: boolean }) {
+  const keyword = { color: '#38BDF8' };
+  const call = { color: '#A78BFA' };
+  return <div className="mock-editor-code mono" id="rd-editor-code">
+    <span style={{ color: '#6B7280' }}>{windows ? '// Windows DXGI Desktop Duplication -> Zero-Copy NVENC' : '// Linux PipeWire / XShm -> VA-API Hardware Pipeline'}</span>{'\n'}
+    <span style={keyword}>pub async fn</span> <span style={call}>{windows ? 'stream_dxgi_frame' : 'stream_linux_frame'}</span>{'(peer: &MeshPeer) -> Result<()> {\n'}
+    {'    '}<span style={keyword}>let</span>{windows ? ' surface = dxgi.' : ' dmabuf = portal.'}<span style={call}>{windows ? 'acquire_gpu_texture' : 'next_pipewire_frame'}</span>{windows ? '(vdd_sync: ' : '().'}{windows ? <span style={{ color: '#34D399' }}>true</span> : <span style={keyword}>await</span>}{windows ? ')?;\n' : '?;\n'}
+    {'    '}<span style={keyword}>let</span>{windows ? ' frame = nvenc.' : ' frame = vaapi.'}<span style={call}>{windows ? 'encode_zero_copy' : 'encode_hevc'}</span>{windows ? '(surface, Chroma::Yuv444)?;\n' : '(dmabuf, Chroma::Yuv444)?;\n'}
+    {'    peer.'}<span style={call}>send_quic_datagram</span>{'(frame, Mtu::Fixed('}<span style={{ color: '#F59E0B' }}>1200</span>{')).'}<span style={keyword}>await</span>{'?;\n    Ok(())\n}'}
+  </div>;
+}
+
+export function RemoteDesktopView({ device, telemetry: initialTelemetry, viewOnly = false }: { device: Device; telemetry: Telemetry; viewOnly?: boolean }) {
+  const { rdOpts: opts, toggleDesktopOption, disconnect, notify, keyboardLocked, optionsPending } = useMirynStore();
+  const [frameStats, setFrameStats] = useState<{ telemetry: Telemetry; decodeMs: number }>();
+  const [foreground, setForeground] = useState(!document.hidden);
+  const [touchMode, setTouchMode] = useState<TouchMode>('trackpad');
+  const [localReadOnly, setLocalReadOnly] = useState(false);
+  const inputBlocked = viewOnly || localReadOnly || opts.privacy;
+  const [zoom, setZoom] = useState<Zoom>('fit');
+  const [clipboard, setClipboard] = useState(false);
+  const [displays, setDisplays] = useState<RemoteDisplay[]>([]);
+  const [selectedDisplay, setSelectedDisplay] = useState<number>();
+  const [macroOpen, setMacroOpen] = useState(false);
+  const [audioOn, setAudioOn] = useState(true);
+  const [micOn, setMicOn] = useState(false);
+  const [superRes, setSuperRes] = useState('native');
+  const [targetFps, setTargetFps] = useState(120);
+  const [wirelessDisplay, setWirelessDisplay] = useState<RemoteDisplay | null>(null);
+  const remote = isNative && device.source !== 'local' && device.source !== 'sample';
+  const unlock = useCallback(() => useMirynStore.setState({ keyboardLocked: false }), []);
+  const input = useRemoteInput(device.id, remote && !inputBlocked, keyboardLocked && !inputBlocked, unlock);
+  const touch = useMobileDesktopInput(device.id, remote && !inputBlocked && (!isAndroid || foreground), touchMode);
+  const canvas = useRef<HTMLCanvasElement>(null);
+  const telemetry = frameStats?.telemetry ?? initialTelemetry;
+  const decodeMs = frameStats?.decodeMs ?? 0;
+  const fileName = device.osType === 'windows' ? 'capture_dxgi.rs' : 'capture_pipewire.rs';
+
+  useEffect(() => {
+    if (!isAndroid) return;
+    const update = () => setForeground(!document.hidden);
+    document.addEventListener('visibilitychange', update);
+    return () => document.removeEventListener('visibilitychange', update);
+  }, []);
+
+  useEffect(() => {
+    const target = canvas.current;
+    if (!target) return;
+    const context = target.getContext('2d', { alpha: false });
+    if (!context) return;
+    if (opts.privacy) {
+      context.clearRect(0, 0, target.width, target.height);
+      return;
+    }
+    if (isAndroid && !foreground) return;
+    let active = true;
+    let disposeChannel: (() => void) | undefined;
+    let disposeTelemetry: (() => void) | undefined;
+    let latest: Telemetry | undefined;
+    let lastStats = -Infinity;
+    let lastError: string | undefined;
+
+    const renderer = new CanvasVideoRenderer(target, context, {
+      onDecoded: (decodeMs) => {
+        const now = performance.now();
+        if (latest && now - lastStats >= 200) {
+          lastStats = now;
+          setFrameStats({ telemetry: latest, decodeMs });
+        }
+      },
+      onNeedKeyframe: () => {
+        if (active && remote) void bridge.requestDesktopKeyframe(device.id).catch(() => {});
+      },
+      onError: (message) => {
+        if (active && lastError !== message && !useMirynStore.getState().sessionPending) notify(message);
+        lastError = message;
+      },
+    });
+
+    if (remote) {
+      void bridge.setDesktopCodec(device.id, supportsWebCodecsH264(), targetFps).catch(() => {});
+    }
+
+    void bridge.subscribeDesktopFrames(device.id, (buffer) => {
+      if (active) renderer.pushFrame(buffer);
+    }).then((stop) => {
+      if (!active) { stop(); return; }
+      disposeChannel = stop;
+      if (isAndroid && remote) void bridge.requestDesktopKeyframe(device.id).catch(() => {});
+    }).catch((error) => { if (active) notify(errorText(error)); });
+
+    void bridge.frameReady(({ deviceId, value }) => {
+      if (active && deviceId === device.id) {
+        latest = value;
+        const now = performance.now();
+        if (now - lastStats >= 250) {
+          lastStats = now;
+          setFrameStats((prev) => ({ telemetry: value, decodeMs: prev?.decodeMs ?? 0 }));
+        }
+      }
+    }).then((stop) => {
+      if (!active) { stop(); return; }
+      disposeTelemetry = stop;
+    }).catch((error) => { if (active) notify(errorText(error)); });
+
+    return () => {
+      active = false;
+      disposeChannel?.();
+      disposeTelemetry?.();
+      renderer.dispose();
+    };
+  }, [device.id, opts.privacy, notify, remote, targetFps, foreground]);
+
+  useEffect(() => {
+    const target = canvas.current;
+    if (!target) return;
+    const update = () => target.style.setProperty('--pixel-ratio', String(window.devicePixelRatio));
+    update();
+    window.addEventListener('resize', update);
+    return () => window.removeEventListener('resize', update);
+  }, []);
+
+  useEffect(() => {
+    if (!remote) return;
+    let active = true;
+    let dispose: (() => void) | undefined;
+    let sawEvent = false;
+    void bridge.remoteDisplays(({ deviceId, value }) => {
+      if (!active || deviceId !== device.id) return;
+      sawEvent = true;
+      setDisplays(value);
+    }).then(async (stop) => {
+      if (!active) { stop(); return; }
+      dispose = stop;
+      const items = await bridge.getDisplays(device.id);
+      if (active && !sawEvent) setDisplays(items);
+    }).catch((error) => { if (active) notify(errorText(error)); });
+    return () => { active = false; dispose?.(); };
+  }, [device.id, notify, remote]);
+
+  useEffect(() => {
+    if (!remote || !clipboard || (isAndroid && !foreground)) return;
+    let active = true;
+    let timer: number | undefined;
+    let dispose: (() => void) | undefined;
+    let lastLocal: string | null = null;
+    let revision = 0;
+    let received = Promise.resolve();
+
+    async function sendLocal() {
+      const readRevision = revision;
+      try {
+        await received;
+        if (!active || readRevision !== revision) return;
+        const text = await bridge.readClipboard();
+        if (active && readRevision === revision && text !== null && text !== lastLocal) {
+          await bridge.sendClipboard(device.id, text);
+          if (readRevision === revision) lastLocal = text;
+        }
+      } catch (error) {
+        if (active) { notify(errorText(error)); setClipboard(false); }
+      } finally {
+        if (active) timer = window.setTimeout(() => void sendLocal(), 1200);
+      }
+    }
+
+    void bridge.remoteClipboard(({ deviceId, value }) => {
+      if (!active || deviceId !== device.id) return;
+      const incoming = ++revision;
+      received = received.then(async () => {
+        if (!active || incoming !== revision || value === lastLocal) return;
+        await bridge.writeClipboard(value);
+        lastLocal = value;
+        if (active) notify('已同步远端剪贴板');
+      }).catch((error) => {
+        if (active) { notify(errorText(error)); setClipboard(false); }
+      });
+    }).then((stop) => {
+      if (!active) { stop(); return; }
+      dispose = stop;
+      void sendLocal();
+    }).catch((error) => {
+      if (active) { notify(errorText(error)); setClipboard(false); }
+    });
+    return () => { active = false; window.clearTimeout(timer); dispose?.(); };
+  }, [clipboard, device.id, notify, remote, foreground]);
+
+  useEffect(() => {
+    if (zoom !== 'fullscreen') return;
+    return () => { void bridge.fullscreen(false).catch((error) => notify(errorText(error))); };
+  }, [zoom, notify]);
+
+  async function changeZoom(next: Zoom) {
+    try {
+      if (next === 'fullscreen' && zoom !== next) {
+        await bridge.fullscreen(true);
+        if (!canvas.current) { await bridge.fullscreen(false); return; }
+      }
+      setZoom(next);
+    } catch (error) { notify(errorText(error)); }
+  }
+
+  async function switchDisplay(index: number) {
+    try {
+      await bridge.selectDisplay(device.id, index);
+      setSelectedDisplay(index);
+    } catch (error) { notify(errorText(error)); }
+  }
+
+  async function changeSuperResolution(preset: string) {
+    try {
+      if (preset === 'native') {
+        await bridge.clearVirtualResolution(device.id);
+        setSuperRes('native');
+        notify('已恢复远端物理分辨率');
+      } else {
+        const [w, h] = preset.split('x').map(Number);
+        await bridge.setVirtualResolution(device.id, w, h, 60);
+        setSuperRes(preset);
+        notify(`超级屏已切换至 ${w}×${h} @ 60Hz`);
+      }
+    } catch (error) { notify(errorText(error)); }
+  }
+
+  async function toggleWirelessDisplay() {
+    try {
+      if (wirelessDisplay) {
+        await bridge.disableWirelessDisplay(device.id);
+        setWirelessDisplay(null);
+        notify('已关闭无线副屏并释放虚拟显示器');
+      } else {
+        const width = Math.max(1280, Math.min(3840, Math.round(window.screen.width * (window.devicePixelRatio || 1)) & ~1));
+        const height = Math.max(720, Math.min(2160, Math.round(window.screen.height * (window.devicePixelRatio || 1)) & ~1));
+        const info = await bridge.enableWirelessDisplay(device.id, width, height, 60);
+        setWirelessDisplay(info);
+        notify(`无线副屏已就绪：${info.name}`);
+      }
+    } catch (error) { notify(errorText(error)); }
+  }
+
+  function toggleAudio() {
+    void bridge.setAudioEnabled(device.id, !audioOn)
+      .then((next) => { setAudioOn(next); notify(next ? '已开启远端声音' : '已静音远端声音'); })
+      .catch((error) => notify(errorText(error)));
+  }
+
+  function toggleMic() {
+    void bridge.setMicEnabled(device.id, !micOn)
+      .then((next) => { setMicOn(next); notify(next ? '已开启麦克风远传' : '已关闭麦克风远传'); })
+      .catch((error) => notify(errorText(error)));
+  }
+
+  function changeFps(fps: number) {
+    setTargetFps(fps);
+    void bridge.setDesktopCodec(device.id, supportsWebCodecsH264(), fps).catch((error) => notify(errorText(error)));
+  }
+
+  const controls = {
+    deviceId: device.id, mode: touchMode, setMode: setTouchMode, enabled: remote && !inputBlocked && foreground,
+    readOnly: viewOnly || localReadOnly, canToggleReadOnly: !viewOnly, toggleReadOnly: () => setLocalReadOnly(!localReadOnly),
+    audio: audioOn, toggleAudio, displays, selectedDisplay, selectDisplay: (index: number) => void switchDisplay(index),
+    resetZoom: touch.resetZoom, send: touch.send, toggleMacros: () => setMacroOpen(!macroOpen),
+  };
+
+  return (
+    <section className="view flush active" id="view-desktop">
+        <div className="rd-stage" data-zoom={zoom} data-live={isNative}>
+          <div className="rd-controls">
+            {!isAndroid && <div className="rd-capsule-wrap">
+            <div className="rd-capsule">
+              <div className="rd-meta">
+                <span className="dot online"></span>
+                <span id="rd-device-name">{device.name}</span>
+                {(viewOnly || localReadOnly) && <span className="rd-viewonly-badge">只读</span>}
+                {telemetry.route && <span className="mono">{telemetry.route}</span>}
+                <span className="mono" style={{"color":"#10B981","fontSize":"11px"}} id="rd-live-stat">{Math.round(telemetry.fps)} FPS · {(telemetry.latency.total_ms + (remote ? decodeMs : 0)).toFixed(1)}ms</span>
+              </div>
+
+              <button type="button" className={opts.sharp444 ? "rd-pill-btn active" : "rd-pill-btn"} id="rd-toggle-444" disabled={optionsPending} aria-pressed={opts.sharp444} onClick={() => void toggleDesktopOption("sharp444")}>4:4:4 锐利</button>
+              <button type="button" className={opts.vdd ? "rd-pill-btn active" : "rd-pill-btn"} id="rd-toggle-vdd" disabled={optionsPending} aria-pressed={opts.vdd} onClick={() => void toggleDesktopOption("vdd")}>自适应虚拟屏 VDD</button>
+              <button type="button" className={opts.privacy ? "rd-pill-btn active" : "rd-pill-btn"} id="rd-toggle-privacy" disabled={optionsPending} aria-pressed={opts.privacy} onClick={() => void toggleDesktopOption("privacy")}>隐私黑屏</button>
+              <button type="button" className={opts.hud ? "rd-pill-btn active" : "rd-pill-btn"} id="rd-toggle-hud" aria-pressed={opts.hud} onClick={() => void toggleDesktopOption("hud")}>性能 HUD</button>
+              {isNative && <select className="rd-pill-btn rd-select" aria-label="缩放模式" value={zoom} onChange={(event) => void changeZoom(event.target.value as Zoom)}>
+                <option value="fit">适应</option>
+                <option value="actual">1:1</option>
+                <option value="fullscreen">全屏</option>
+              </select>}
+              {remote && <>
+                <select className="rd-pill-btn rd-select" aria-label="目标帧率" value={targetFps}
+                  onChange={(event) => changeFps(Number(event.target.value))}>
+                  <option value={60}>60 FPS</option>
+                  <option value={120}>120 FPS</option>
+                </select>
+                <select className="rd-pill-btn rd-select" aria-label="超级屏分辨率" value={superRes}
+                  onChange={(event) => void changeSuperResolution(event.target.value)}>
+                  <option value="native">物理分辨率</option>
+                  <option value="1920x1080">超级屏 1080P</option>
+                  <option value="2560x1440">超级屏 2K</option>
+                  <option value="3840x2160">超级屏 4K</option>
+                  <option value="5120x2160">超级屏 5K 超宽</option>
+                </select>
+                <button type="button" className={wirelessDisplay ? 'rd-pill-btn active' : 'rd-pill-btn'} aria-pressed={!!wirelessDisplay}
+                  onClick={() => void toggleWirelessDisplay()}>
+                  {wirelessDisplay ? '无线副屏开' : '无线副屏'}
+                </button>
+                <button type="button" className={audioOn ? 'rd-pill-btn active' : 'rd-pill-btn'} aria-pressed={audioOn}
+                  onClick={toggleAudio}>
+                  {audioOn ? '声音开' : '已静音'}
+                </button>
+                <button type="button" className={micOn ? 'rd-pill-btn active' : 'rd-pill-btn'} aria-pressed={micOn} disabled={opts.privacy || viewOnly}
+                  onClick={toggleMic}>
+                  {micOn ? '麦克风开' : '麦克风'}
+                </button>
+                <button type="button" className={keyboardLocked ? 'rd-pill-btn active' : 'rd-pill-btn'} aria-pressed={keyboardLocked} disabled={opts.privacy || viewOnly}
+                  title={keyboardLocked ? '按 Ctrl+Alt+Shift 解锁' : '将键盘快捷键发送到远端'}
+                  onClick={() => useMirynStore.setState({ keyboardLocked: !keyboardLocked })}>{keyboardLocked ? '键盘已锁 · 解锁' : '键盘锁定'}</button>
+                <button type="button" className={clipboard ? 'rd-pill-btn active' : 'rd-pill-btn'} aria-pressed={clipboard} onClick={() => setClipboard(!clipboard)}>剪贴板同步</button>
+                {displays.length > 1 && <select className="rd-pill-btn rd-select" aria-label="切换显示器"
+                  value={displays.find((item) => item.index === selectedDisplay)?.index ?? displays.find((item) => item.primary)?.index ?? displays[0].index}
+                  onChange={(event) => void switchDisplay(Number(event.target.value))}>
+                  {displays.map((display) => <option key={display.index} value={display.index}>{display.name} · {display.width} × {display.height}</option>)}
+                </select>}
+              </>}
+              <button type="button" className={macroOpen ? "rd-pill-btn active" : "rd-pill-btn"} aria-pressed={macroOpen} onClick={() => setMacroOpen(!macroOpen)}>宏键盘</button>
+              {isNative && !isAndroid && <button type="button" className="rd-pill-btn" onClick={() => void bridge.openPipWindow(device.id).catch((err) => notify(errorText(err)))}>小窗</button>}
+              <button type="button" className={opts.file ? "rd-pill-btn active" : "rd-pill-btn"} id="rd-toggle-file" aria-pressed={opts.file} onClick={() => void toggleDesktopOption("file")}>文件快传</button>
+              <button type="button" className="rd-disconnect" id="rd-disconnect-btn" onClick={() => void disconnect()}>断开</button>
+            </div>
+          </div>}
+
+          <div className={opts.privacy ? "privacy-alert show" : "privacy-alert"} id="rd-privacy-alert">
+            隐私黑屏已生效 · 视频输出已遮蔽
+          </div>
+
+            <FileTransferPopover open={opts.file} remote={remote} deviceId={device.id} onClose={() => void toggleDesktopOption('file')} />
+            <MacroKeyboardSidebar deviceId={device.id} open={macroOpen} disabled={isAndroid ? !controls.enabled : opts.privacy || viewOnly} onClose={() => setMacroOpen(false)} />
+          </div>
+
+          <div className="rd-desktop-canvas" id="rd-desktop-canvas" data-target-os={device.osType} data-private={opts.privacy}>
+            <div className="rd-linux-topbar mono">
+              <span>Activities</span>
+              <span id="rd-linux-clock">Sun 19:03</span>
+              <span>Wayland · PipeWire</span>
+            </div>
+
+            <div className="rd-workspace-center">
+              {isNative ? <canvas ref={canvas} className="live-canvas" aria-label="桌面采集画面" width={0} height={0}
+                tabIndex={remote && !inputBlocked ? 0 : undefined} {...input}
+                style={touch.viewport.scale === 1 ? undefined : { transform: 'translate(' + touch.viewport.x + 'px, ' + touch.viewport.y + 'px) scale(' + touch.viewport.scale + ')' }}
+                onPointerDown={(event) => event.pointerType === 'touch' ? touch.events.onPointerDown(event) : input.onPointerDown?.(event)}
+                onPointerMove={(event) => event.pointerType === 'touch' ? touch.events.onPointerMove(event) : input.onPointerMove?.(event)}
+                onPointerUp={(event) => event.pointerType === 'touch' ? touch.events.onPointerUp(event) : input.onPointerUp?.(event)}
+                onPointerCancel={touch.events.onPointerCancel}
+                onLostPointerCapture={(event) => event.pointerType === 'touch' ? touch.events.onLostPointerCapture(event) : input.onLostPointerCapture?.()} /> : (
+              <div className="mock-editor" aria-hidden={opts.privacy} hidden={opts.privacy}>
+                <div className="mock-editor-bar mono">
+                  <span id="rd-editor-title">miryn / src / {fileName} — {device.name}</span>
+                  <span id="rd-editor-badge">{telemetry.chroma} · {telemetry.vddActive ? "VDD Active" : "Physical Display"}</span>
+                </div>
+                <div className="mock-editor-body">
+                  <div className="mock-editor-tree mono">
+                    <div style={{"color":"#F4F4F5","fontWeight":600}}>WORKSPACE</div>
+                    <div>▸ mesh_easytier/</div>
+                    <div style={{"color":"#38BDF8"}}>▾ capture/</div>
+                    <div style={{"paddingLeft":"10px","color":"#E4E4E7"}} id="rd-editor-file">{fileName}</div>
+                    <div style={{"paddingLeft":"10px"}}>vdd_sync.rs</div>
+                    <div>▸ quic_mux/</div>
+                    <div>Cargo.toml</div>
+                  </div>
+                  <EditorCode windows={device.osType === "windows"} />
+                </div>
+              </div>
+            )}
+              {touch.cursor && touchMode === 'trackpad' && !inputBlocked && <span className="remote-touch-cursor" aria-hidden
+                style={{ left: touch.cursor.x, top: touch.cursor.y }} />}
+            </div>
+
+            <div className="rd-win-taskbar mono">
+              <span>Windows 11 · Zero-Copy Surface</span>
+              <span id="rd-taskbar-spec">{isNative ? `${telemetry.width} × ${telemetry.height} · ${telemetry.codec}` : device.spec}</span>
+            </div>
+
+            <div className={opts.hud ? "rd-hud show mono" : "rd-hud mono"} id="rd-hud" style={{ pointerEvents: 'auto' }}>
+              <div className="hud-line" style={{ marginBottom: '4px', paddingBottom: '4px', borderBottom: '1px solid rgba(255,255,255,0.08)', alignItems: 'center' }}>
+                <span className="hud-k" style={{ fontWeight: 600 }}>性能 HUD</span>
+                <button
+                  type="button"
+                  aria-label="隐藏性能 HUD"
+                  title="隐藏性能 HUD"
+                  onClick={() => void toggleDesktopOption("hud")}
+                  style={{ background: 'rgba(255,255,255,0.08)', border: 'none', color: '#E4E4E7', borderRadius: '4px', padding: '1px 6px', fontSize: '11px', cursor: 'pointer', lineHeight: '16px' }}
+                >
+                  隐藏 ×
+                </button>
+              </div>
+              <div className="hud-line"><span className="hud-k">采集</span><span>{ms(telemetry.latency.capture_ms)}</span></div>
+              <div className="hud-line"><span className="hud-k">编码</span><span>{ms(telemetry.latency.encode_ms)}</span></div>
+              <div className="hud-line"><span className="hud-k">网络</span><span style={{"color":"#10B981"}} id="hud-net">{ms(telemetry.latency.network_ms)}</span></div>
+              <div className="hud-line"><span className="hud-k">解码</span><span>{ms(remote ? decodeMs : telemetry.latency.decode_ms)}</span></div>
+              <div style={{"height":"1px","background":"rgba(255,255,255,0.08)","margin":"2px 0"}}></div>
+              <div className="hud-line"><span className="hud-k">编码器</span><span>{telemetry.codec}</span></div>
+              <div className="hud-line"><span className="hud-k">色彩采样</span><span id="hud-chroma">{telemetry.chroma}</span></div>
+              <div className="hud-line"><span className="hud-k">虚拟屏</span><span id="hud-vdd">{telemetry.vddActive ? (isNative && telemetry.vddSimulated ? "模拟虚拟屏" : "自适应已同步") : "远端物理屏"}</span></div>
+            </div>
+          </div>
+          {isAndroid ? <MobileDesktopControls {...controls} name={device.name} fps={telemetry.fps}
+            latency={telemetry.latency.total_ms + (remote ? decodeMs : 0)} scale={touch.viewport.scale}
+            remote={remote} androidPeer={/^android\b/i.test(device.os)} actualSize={zoom === 'actual'}
+            toggleActualSize={() => { touch.resetZoom(); void changeZoom(zoom === 'actual' ? 'fit' : 'actual'); }}
+            targetFps={targetFps} setTargetFps={changeFps} resolution={superRes} setResolution={(preset) => void changeSuperResolution(preset)}
+            wireless={!!wirelessDisplay} toggleWireless={() => void toggleWirelessDisplay()}
+            mic={micOn} toggleMic={toggleMic} clipboard={clipboard} toggleClipboard={() => setClipboard(!clipboard)}
+            keyboardLocked={keyboardLocked} toggleKeyboardLock={() => useMirynStore.setState({ keyboardLocked: !keyboardLocked })} />
+            : remote && <CompactDesktopControls {...controls} />}
+        </div>
+      </section>
+  );
+}

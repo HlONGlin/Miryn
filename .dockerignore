@@ -1,0 +1,11 @@
+target/
+apps/desktop/node_modules/
+apps/desktop/dist/
+apps/desktop/src-tauri/target/
+dist/
+.git/
+*.db
+*.db-shm
+*.db-wal
+miryn.html
+miryn.md

@@ -1,0 +1,805 @@
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
+};
+
+use anyhow::{bail, ensure, Context, Result};
+use miryn_host::{
+    audio::{read_audio_packet, AudioCapture, AudioPlayback},
+    connection::RemoteConnection,
+    protocol::{
+        ClientDesktopMsg, DesktopFrame, DesktopOptions, DisplayInfo, FramePixels, HostDesktopMsg,
+        STREAM_TAG_AUDIO, STREAM_TAG_DESKTOP, STREAM_TAG_MIC,
+    },
+};
+use miryn_media::vdd::validate_resolution;
+use miryn_proto::{read_frame, write_frame, LatencyBreakdown};
+use serde::Serialize;
+use tauri::{
+    async_runtime::JoinHandle,
+    ipc::{Channel, InvokeResponseBody},
+    AppHandle, Emitter, Manager,
+};
+use tokio::{
+    sync::{mpsc, oneshot, watch},
+    time::{self, timeout},
+};
+
+use crate::commands::DesktopTelemetry;
+
+const FRAME_TIMEOUT: Duration = Duration::from_secs(8);
+
+fn record_frame(arrivals: &mut VecDeque<Instant>, now: Instant) -> f32 {
+    while arrivals
+        .front()
+        .is_some_and(|arrival| now.duration_since(*arrival) >= Duration::from_secs(1))
+    {
+        arrivals.pop_front();
+    }
+    arrivals.push_back(now);
+    arrivals.len() as f32
+}
+const AUDIO_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+const TELEMETRY_INTERVAL: Duration = Duration::from_millis(250);
+const FRAME_HEADER_LEN: usize = 9;
+
+pub(crate) fn desktop_frame_packet(width: u32, height: u32, kind: u8, payload: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(FRAME_HEADER_LEN + payload.len());
+    bytes.extend_from_slice(&width.to_le_bytes());
+    bytes.extend_from_slice(&height.to_le_bytes());
+    bytes.push(kind);
+    bytes.extend_from_slice(payload);
+    bytes
+}
+
+#[derive(Default)]
+pub(crate) struct FrameChannels {
+    subscribers: HashMap<String, Channel<InvokeResponseBody>>,
+}
+
+impl FrameChannels {
+    pub(crate) fn subscribe(
+        &mut self,
+        label: String,
+        channel: Channel<InvokeResponseBody>,
+        latest: Vec<u8>,
+    ) -> Result<()> {
+        channel.send(InvokeResponseBody::Raw(latest))?;
+        self.subscribers.insert(label, channel);
+        Ok(())
+    }
+
+    pub(crate) fn unsubscribe(&mut self, label: &str, channel_id: Option<u32>) {
+        if self
+            .subscribers
+            .get(label)
+            .is_some_and(|channel| channel_id.is_none_or(|id| id == channel.id()))
+        {
+            self.subscribers.remove(label);
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.subscribers.clear();
+    }
+
+    pub(crate) fn publish(&mut self, bytes: &[u8]) -> bool {
+        self.subscribers.retain(|_, channel| {
+            channel
+                .send(InvokeResponseBody::Raw(bytes.to_vec()))
+                .is_ok()
+        });
+        !self.subscribers.is_empty()
+    }
+}
+
+#[derive(Default)]
+struct FrameDelivery {
+    channels: FrameChannels,
+    privacy: bool,
+}
+
+struct MicTask {
+    stop: Option<oneshot::Sender<()>>,
+    task: JoinHandle<()>,
+}
+
+impl MicTask {
+    async fn stop(mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        let _ = timeout(Duration::from_secs(2), &mut self.task).await;
+    }
+}
+
+impl Drop for MicTask {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+struct Snapshot {
+    bytes: Vec<u8>,
+    telemetry: DesktopTelemetry,
+    options: DesktopOptions,
+}
+
+impl Snapshot {
+    fn new(frame: DesktopFrame, route: &'static str, network_ms: f32, fps: f32) -> Self {
+        let (codec, chroma, kind, payload) = match &frame.pixels {
+            FramePixels::Jpeg(jpeg) => (
+                "JPEG",
+                if frame.options.sharp_444 {
+                    "YUV 4:4:4"
+                } else {
+                    "YUV 4:2:0"
+                },
+                1,
+                jpeg.as_slice(),
+            ),
+            FramePixels::Rgba(rgba) => ("RGBA", "RGBA", 2, rgba.as_slice()),
+            FramePixels::H264 { data, keyframe } => (
+                "H.264",
+                "YUV 4:2:0",
+                if *keyframe { 3 } else { 4 },
+                data.as_slice(),
+            ),
+            FramePixels::Black => ("—", "—", 0, &[][..]),
+        };
+        let bytes = desktop_frame_packet(frame.width, frame.height, kind, payload);
+        Self {
+            telemetry: DesktopTelemetry {
+                latency: LatencyBreakdown::new(frame.capture_ms, frame.encode_ms, network_ms, 0.0),
+                width: frame.width,
+                height: frame.height,
+                fps,
+                chroma,
+                codec,
+                vdd_active: frame.vdd_active,
+                vdd_simulated: frame.vdd_simulated,
+                frame_bytes: payload.len(),
+                mock: false,
+                route: Some(route),
+            },
+            bytes,
+            options: frame.options,
+        }
+    }
+
+    fn visible_bytes(&self, privacy: bool) -> std::borrow::Cow<'_, [u8]> {
+        if privacy && !self.options.privacy_curtain {
+            return desktop_frame_packet(self.telemetry.width, self.telemetry.height, 0, &[])
+                .into();
+        }
+        self.bytes.as_slice().into()
+    }
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DesktopEvent<T> {
+    pub device_id: String,
+    pub value: T,
+}
+
+pub struct RemoteDesktop {
+    pub device_id: String,
+    pub connection: RemoteConnection,
+    commands: mpsc::Sender<ClientDesktopMsg>,
+    view_only: bool,
+    frames: watch::Receiver<Arc<Snapshot>>,
+    delivery: Arc<Mutex<FrameDelivery>>,
+    options: DesktopOptions,
+    displays: Arc<Mutex<Vec<DisplayInfo>>>,
+    wireless_ready: Arc<Mutex<Option<oneshot::Sender<DisplayInfo>>>>,
+    task: JoinHandle<()>,
+    lifetime: watch::Receiver<()>,
+    audio_enabled: Arc<AtomicBool>,
+    resume_audio: bool,
+    audio_task: Mutex<Option<JoinHandle<()>>>,
+    mic_task: tokio::sync::Mutex<Option<MicTask>>,
+}
+
+impl RemoteDesktop {
+    pub async fn start(
+        app: AppHandle,
+        connection: RemoteConnection,
+        device_id: String,
+        sharp_444: bool,
+        vdd: bool,
+        view_only: bool,
+    ) -> Result<Self> {
+        let route = connection.route.desktop_label();
+        let (mut send, mut recv) = connection.open_stream(STREAM_TAG_DESKTOP, 10).await?;
+        write_frame(&mut send, &ClientDesktopMsg::Start { sharp_444, vdd }).await?;
+        if view_only {
+            write_frame(&mut send, &ClientDesktopMsg::SetViewOnly(true)).await?;
+        }
+        let mut first_displays = Vec::new();
+        let frame = timeout(FRAME_TIMEOUT, async {
+            loop {
+                match read_frame::<_, HostDesktopMsg>(&mut recv).await? {
+                    HostDesktopMsg::Frame(frame) => break Ok(frame),
+                    HostDesktopMsg::Error(error) => bail!("{error}"),
+                    HostDesktopMsg::Displays(items) => first_displays = items,
+                    HostDesktopMsg::VirtualDisplayReady(info) => {
+                        remember_display(&mut first_displays, info);
+                    }
+                    HostDesktopMsg::Clipboard(_) | HostDesktopMsg::Pong { .. } => {}
+                }
+            }
+        })
+        .await
+        .context("等待远端桌面画面超时")??;
+        let first_frame_at = Instant::now();
+        let options = frame.options;
+        let mut latency = connection.connection.rtt().as_secs_f32() * 500.0;
+        let (latest, frames) = watch::channel(Arc::new(Snapshot::new(frame, route, latency, 1.0)));
+        let delivery = Arc::new(Mutex::new(FrameDelivery::default()));
+        let publishing = Arc::clone(&delivery);
+        let (commands, mut queued) = mpsc::channel(64);
+        let began = Instant::now();
+        let displays = Arc::new(Mutex::new(first_displays));
+        let display_cache = Arc::clone(&displays);
+        let wireless_ready = Arc::new(Mutex::new(None::<oneshot::Sender<DisplayInfo>>));
+        let ready_reply = Arc::clone(&wireless_ready);
+        let target = device_id.clone();
+        let (alive, lifetime) = watch::channel(());
+        let task = tauri::async_runtime::spawn(async move {
+            let _alive = alive;
+            let result: Result<()> = tokio::select! {
+                result = async {
+                    let mut pings = time::interval(Duration::from_secs(2));
+                    pings.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+                    let mut seq = 0;
+                    loop {
+                        let next = tokio::select! {
+                            biased;
+                            message = queued.recv() => {
+                                let Some(message) = message else { break; };
+                                message
+                            }
+                            _ = pings.tick() => {
+                                seq += 1;
+                                ClientDesktopMsg::Ping { seq, sent_ms: began.elapsed().as_millis() as u64 }
+                            }
+                        };
+                        let stopping = matches!(next, ClientDesktopMsg::Stop);
+                        write_frame(&mut send, &next).await?;
+                        if stopping { break; }
+                    }
+                    send.finish()?;
+                    Ok(())
+                } => result,
+                result = async {
+                    let mut arrivals = VecDeque::from([first_frame_at]);
+                    let mut telemetry_at = None;
+                    loop {
+                        match read_frame(&mut recv).await? {
+                            HostDesktopMsg::Frame(frame) => {
+                                let now = Instant::now();
+                                let fps = record_frame(&mut arrivals, now);
+                                let snapshot = Arc::new(Snapshot::new(frame, route, latency, fps));
+                                let channel_active = {
+                                    let mut delivery = publishing.lock().unwrap();
+                                    latest.send_replace(snapshot.clone());
+                                    let bytes = snapshot.visible_bytes(delivery.privacy);
+                                    delivery.channels.publish(&bytes)
+                                };
+                                if !channel_active || telemetry_at.is_none_or(|last| now.duration_since(last) >= TELEMETRY_INTERVAL) {
+                                    telemetry_at = Some(now);
+                                    desktop_event(&app, &target, "desktop-frame-ready", snapshot.telemetry.clone());
+                                }
+                            }
+                            HostDesktopMsg::Pong { echo_ms, .. } => {
+                                latency = (began.elapsed().as_millis() as u64).saturating_sub(echo_ms) as f32 * 0.5;
+                            }
+                            HostDesktopMsg::Error(error) => bail!("{error}"),
+                            HostDesktopMsg::Displays(items) => {
+                                display_cache.lock().unwrap().clone_from(&items);
+                                desktop_event(&app, &target, "remote-displays", items);
+                            }
+                            HostDesktopMsg::VirtualDisplayReady(info) => {
+                                remember_display(&mut display_cache.lock().unwrap(), info.clone());
+                                if let Some(reply) = ready_reply.lock().unwrap().take() {
+                                    let _ = reply.send(info);
+                                }
+                            }
+                            HostDesktopMsg::Clipboard(text) => {
+                                if let Some(state) = app.try_state::<crate::state::AppState>() {
+                                    if !state.is_locked().await {
+                                        desktop_event(&app, &target, "remote-clipboard", text);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } => result,
+            };
+            ready_reply.lock().unwrap().take();
+            if let Err(error) = result {
+                tracing::debug!(%error, "remote desktop stream ended");
+                desktop_event(&app, &target, "desktop-session-ended", error.to_string());
+            }
+        });
+        let audio_enabled = Arc::new(AtomicBool::new(true));
+        let audio_task = spawn_audio(connection.clone(), lifetime.clone(), audio_enabled.clone());
+        Ok(Self {
+            device_id,
+            connection,
+            commands,
+            view_only,
+            frames,
+            delivery,
+            options,
+            displays,
+            wireless_ready,
+            task,
+            lifetime,
+            audio_enabled,
+            resume_audio: false,
+            audio_task: Mutex::new(Some(audio_task)),
+            mic_task: tokio::sync::Mutex::new(None),
+        })
+    }
+
+    pub fn displays(&self) -> Vec<DisplayInfo> {
+        self.displays.lock().unwrap().clone()
+    }
+
+    pub async fn set_virtual_resolution(
+        &self,
+        width: u32,
+        height: u32,
+        refresh_hz: u32,
+    ) -> Result<()> {
+        self.require_display_control()?;
+        validate_resolution(width, height, refresh_hz)?;
+        self.send(ClientDesktopMsg::SetVirtualResolution {
+            width,
+            height,
+            refresh_hz,
+        })
+        .await
+    }
+
+    pub async fn clear_virtual_resolution(&self) -> Result<()> {
+        self.require_display_control()?;
+        self.send(ClientDesktopMsg::ClearVirtualResolution).await
+    }
+
+    pub async fn enable_wireless_display(
+        &self,
+        width: u32,
+        height: u32,
+        refresh_hz: u32,
+    ) -> Result<DisplayInfo> {
+        self.require_display_control()?;
+        validate_resolution(width, height, refresh_hz)?;
+        let (reply, ready) = oneshot::channel();
+        {
+            let mut pending = self.wireless_ready.lock().unwrap();
+            ensure!(pending.is_none(), "正在等待远端确认上一次无线副屏请求");
+            *pending = Some(reply);
+        }
+        if let Err(error) = self
+            .send(ClientDesktopMsg::ExtendVirtualDisplay {
+                width,
+                height,
+                refresh_hz,
+            })
+            .await
+        {
+            self.wireless_ready.lock().unwrap().take();
+            return Err(error);
+        }
+        // Keep a timed-out reply slot until the stream drains the corresponding message.
+        let mut lifetime = self.lifetime.clone();
+        tokio::select! {
+            result = timeout(Duration::from_secs(5), ready) => {
+                result.context("等待远端无线副屏确认超时")?.context("远端桌面连接已结束")
+            }
+            _ = lifetime.changed() => bail!("远端桌面连接已结束"),
+        }
+    }
+
+    pub async fn disable_wireless_display(&self) -> Result<()> {
+        self.require_display_control()?;
+        self.send(ClientDesktopMsg::RemoveVirtualDisplay).await
+    }
+
+    fn require_display_control(&self) -> Result<()> {
+        ensure!(!self.view_only, "只读观看模式下无法更改远端显示设置");
+        Ok(())
+    }
+
+    pub fn telemetry(&self) -> Result<DesktopTelemetry> {
+        self.frames.has_changed().context("远端桌面连接已结束")?;
+        Ok(self.frames.borrow().telemetry.clone())
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.frames.has_changed().is_ok()
+    }
+
+    pub fn frame(&self) -> Vec<u8> {
+        self.frames
+            .borrow()
+            .visible_bytes(self.options.privacy_curtain)
+            .into_owned()
+    }
+
+    pub(crate) async fn subscribe_frames(
+        &self,
+        label: String,
+        channel: Channel<InvokeResponseBody>,
+    ) -> Result<()> {
+        let needs_idr = {
+            let mut delivery = self.delivery.lock().unwrap();
+            let latest = self.frames.borrow();
+            let bytes = latest.visible_bytes(delivery.privacy).into_owned();
+            let needs_idr = bytes[8] == 4;
+            delivery.channels.subscribe(label, channel, bytes)?;
+            needs_idr
+        };
+        if needs_idr {
+            self.send(ClientDesktopMsg::RequestKeyframe).await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn unsubscribe_frames(&self, label: &str, channel_id: Option<u32>) {
+        self.delivery
+            .lock()
+            .unwrap()
+            .channels
+            .unsubscribe(label, channel_id);
+    }
+
+    pub(crate) fn clear_frame_subscriptions(&self) {
+        self.delivery.lock().unwrap().channels.clear();
+    }
+
+    pub async fn options(&mut self, options: DesktopOptions) -> Result<DesktopTelemetry> {
+        {
+            let mut delivery = self.delivery.lock().unwrap();
+            if options.privacy_curtain && !delivery.privacy {
+                let latest = self.frames.borrow();
+                delivery.channels.publish(&latest.visible_bytes(true));
+            }
+            delivery.privacy = options.privacy_curtain;
+        }
+        self.options = options;
+        self.send(ClientDesktopMsg::SetOptions(options)).await?;
+        let snapshot = timeout(
+            FRAME_TIMEOUT,
+            self.frames.wait_for(|frame| frame.options == options),
+        )
+        .await
+        .context("等待远端桌面更新超时")??;
+        Ok(snapshot.telemetry.clone())
+    }
+
+    pub async fn send(&self, message: ClientDesktopMsg) -> Result<()> {
+        timeout(Duration::from_secs(2), self.commands.send(message))
+            .await
+            .context("远端桌面控制通道繁忙")?
+            .map_err(|_| anyhow::anyhow!("远端桌面连接已结束"))
+    }
+
+    async fn pause_input_for_lock(&self, locked: bool) {
+        if !self.view_only {
+            // The host releases keys and buttons already held when entering view-only mode.
+            let _ = self.send(ClientDesktopMsg::SetViewOnly(locked)).await;
+        }
+    }
+
+    pub(crate) async fn pause_for_lock(&mut self) {
+        self.resume_audio |= self.audio_enabled.swap(false, Ordering::Relaxed);
+        if let Some(task) = self.audio_task.get_mut().unwrap().take() {
+            task.abort();
+            let _ = task.await;
+        }
+        if let Some(task) = self.mic_task.get_mut().take() {
+            task.stop().await;
+        }
+        self.pause_input_for_lock(true).await;
+    }
+
+    pub(crate) async fn resume_after_unlock(&mut self) {
+        self.pause_input_for_lock(false).await;
+        if std::mem::take(&mut self.resume_audio) {
+            self.set_audio_enabled(true);
+        }
+    }
+
+    pub async fn send_input(&self, event: miryn_proto::InputEvent) -> Result<()> {
+        if self.view_only {
+            return Ok(());
+        }
+        self.send(ClientDesktopMsg::Input(event)).await
+    }
+
+    pub fn set_audio_enabled(&self, enabled: bool) -> bool {
+        self.audio_enabled.store(enabled, Ordering::Relaxed);
+        let mut task = self.audio_task.lock().unwrap();
+        if enabled && task.as_ref().is_none_or(|task| task.inner().is_finished()) {
+            *task = Some(spawn_audio(
+                self.connection.clone(),
+                self.lifetime.clone(),
+                self.audio_enabled.clone(),
+            ));
+        }
+        enabled
+    }
+
+    pub async fn set_mic_enabled(&self, enabled: bool) -> Result<bool> {
+        ensure!(!self.view_only, "只读观看模式下已禁用麦克风远传");
+        let mut active = self.mic_task.lock().await;
+        if !enabled {
+            if let Some(task) = active.take() {
+                task.stop().await;
+            }
+            return Ok(false);
+        }
+        if active
+            .as_ref()
+            .is_some_and(|mic| !mic.task.inner().is_finished())
+        {
+            return Ok(true);
+        }
+        active.take();
+        let mut lifetime = self.lifetime.clone();
+        let (send, recv, capture) = tokio::select! {
+            biased;
+            _ = lifetime.changed() => bail!("远端桌面连接已结束"),
+            result = async {
+                let (send, recv) = timeout(Duration::from_secs(3), self.connection.open_stream(STREAM_TAG_MIC, 5))
+                    .await.context("打开远端麦克风通道超时")??;
+                let capture = AudioCapture::microphone().await?;
+                Ok::<_, anyhow::Error>((send, recv, capture))
+            } => result?,
+        };
+        let (stop, stopping) = oneshot::channel();
+        let task = tauri::async_runtime::spawn(async move {
+            if let Err(error) = send_mic(send, recv, capture, stopping, lifetime).await {
+                tracing::debug!(%error, "microphone forwarding ended");
+            }
+        });
+        *active = Some(MicTask {
+            stop: Some(stop),
+            task,
+        });
+        Ok(true)
+    }
+
+    pub async fn stop(&mut self) {
+        if let Some(mic) = self.mic_task.get_mut().take() {
+            mic.stop().await;
+        }
+        self.abort_audio();
+        let _ = self.send(ClientDesktopMsg::Stop).await;
+        let _ = timeout(Duration::from_secs(2), &mut self.task).await;
+    }
+
+    fn abort_audio(&mut self) {
+        if let Some(task) = self.audio_task.get_mut().unwrap().take() {
+            task.abort();
+        }
+    }
+}
+
+impl Drop for RemoteDesktop {
+    fn drop(&mut self) {
+        self.mic_task.get_mut().take();
+        self.abort_audio();
+        self.connection.close();
+        self.task.abort();
+    }
+}
+
+fn remember_display(displays: &mut Vec<DisplayInfo>, info: DisplayInfo) {
+    if let Some(display) = displays
+        .iter_mut()
+        .find(|display| display.index == info.index)
+    {
+        *display = info;
+    } else {
+        displays.push(info);
+    }
+}
+
+fn spawn_audio(
+    connection: RemoteConnection,
+    mut lifetime: watch::Receiver<()>,
+    enabled: Arc<AtomicBool>,
+) -> JoinHandle<()> {
+    tauri::async_runtime::spawn(async move {
+        tokio::select! {
+            _ = lifetime.changed() => {},
+            result = play_remote_audio(&connection, enabled) => {
+                if let Err(error) = result {
+                    tracing::debug!(%error, "remote audio ended");
+                }
+            }
+        }
+    })
+}
+
+async fn play_remote_audio(connection: &RemoteConnection, enabled: Arc<AtomicBool>) -> Result<()> {
+    let (mut send, mut recv) = connection.open_stream(STREAM_TAG_AUDIO, 5).await?;
+    send.finish()?;
+    let mut playback = None;
+    while let Some(packet) = read_audio_packet(&mut recv).await? {
+        if !enabled.load(Ordering::Relaxed) {
+            playback = None;
+            continue;
+        }
+        let output = match &mut playback {
+            Some(output) => output,
+            slot => slot.insert(AudioPlayback::default_output(enabled.clone()).await?),
+        };
+        if enabled.load(Ordering::Relaxed) {
+            output.push(&packet.pcm_i16_le)?;
+        }
+    }
+    Ok(())
+}
+
+async fn send_mic(
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+    mut capture: AudioCapture,
+    mut stopping: oneshot::Receiver<()>,
+    mut lifetime: watch::Receiver<()>,
+) -> Result<()> {
+    loop {
+        let packet = tokio::select! {
+            biased;
+            _ = &mut stopping => break,
+            _ = lifetime.changed() => break,
+            result = recv.read_chunk(1, true) => {
+                result?;
+                break;
+            }
+            packet = capture.recv() => packet,
+        };
+        let Some(packet) = packet else {
+            break;
+        };
+        match timeout(AUDIO_WRITE_TIMEOUT, write_frame(&mut send, &packet)).await {
+            Ok(Ok(())) => {}
+            error => {
+                let _ = send.reset(1u32.into());
+                return error.context("远端麦克风通道写入超时")?.map_err(Into::into);
+            }
+        }
+    }
+    drop(capture);
+    send.finish()?;
+    let _ = timeout(Duration::from_millis(400), recv.read_chunk(1, true)).await;
+    Ok(())
+}
+
+pub(crate) fn desktop_event<T: Clone + Serialize>(
+    app: &AppHandle,
+    device_id: &str,
+    name: &str,
+    value: T,
+) {
+    let event = DesktopEvent {
+        device_id: device_id.into(),
+        value,
+    };
+    if name == "desktop-frame-ready" {
+        let _ = app.emit_to("pip", name, &event);
+    }
+    let _ = app.emit_to("main", name, event);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_rate_counts_all_arrivals_in_the_last_second() {
+        let start = Instant::now();
+        let mut arrivals = VecDeque::new();
+        for index in 0..120 {
+            let offset = Duration::from_millis(index * 1000 / 120);
+            assert_eq!(
+                record_frame(&mut arrivals, start + offset),
+                index as f32 + 1.0
+            );
+        }
+        assert_eq!(
+            record_frame(&mut arrivals, start + Duration::from_secs(1)),
+            120.0
+        );
+        assert_eq!(
+            record_frame(&mut arrivals, start + Duration::from_secs(2)),
+            1.0
+        );
+        assert_eq!(
+            record_frame(&mut arrivals, start + Duration::from_secs(2)),
+            2.0
+        );
+    }
+
+    #[test]
+    fn frame_envelope_and_channel_preserve_codec_and_payload() -> Result<()> {
+        let pixels = [
+            (FramePixels::Black, 0, "—"),
+            (FramePixels::Jpeg(vec![9]), 1, "JPEG"),
+            (FramePixels::Rgba(vec![9]), 2, "RGBA"),
+            (
+                FramePixels::H264 {
+                    data: vec![9],
+                    keyframe: true,
+                },
+                3,
+                "H.264",
+            ),
+            (
+                FramePixels::H264 {
+                    data: vec![9],
+                    keyframe: false,
+                },
+                4,
+                "H.264",
+            ),
+        ];
+        let mut channels = FrameChannels::default();
+        let (send, recv) = std::sync::mpsc::channel();
+        let channel = Channel::new(move |body| {
+            send.send(body).unwrap();
+            Ok(())
+        });
+        channels.subscribe("main".into(), channel, desktop_frame_packet(10, 20, 0, &[]))?;
+        let read = || {
+            let InvokeResponseBody::Raw(bytes) = recv.try_recv().unwrap() else {
+                panic!("expected raw frame");
+            };
+            bytes
+        };
+        assert_eq!(read(), [10, 0, 0, 0, 20, 0, 0, 0, 0]);
+        for (pixels, kind, codec) in pixels {
+            let snapshot = Snapshot::new(
+                DesktopFrame {
+                    frame_id: 1,
+                    width: 2560,
+                    height: 1440,
+                    pixels,
+                    capture_ms: 0.0,
+                    encode_ms: 0.0,
+                    options: DesktopOptions {
+                        sharp_444: true,
+                        privacy_curtain: false,
+                        vdd: false,
+                    },
+                    vdd_active: false,
+                    vdd_simulated: false,
+                },
+                "direct",
+                0.0,
+                120.0,
+            );
+            assert_eq!(snapshot.telemetry.codec, codec);
+            assert!(channels.publish(&snapshot.bytes));
+            let pushed = read();
+            assert_eq!(pushed, snapshot.bytes);
+            assert_eq!(&pushed[..9], &[0, 10, 0, 0, 160, 5, 0, 0, kind]);
+            assert_eq!(&pushed[9..], if kind == 0 { &[][..] } else { &[9][..] });
+            assert_eq!(
+                snapshot.visible_bytes(true).as_ref(),
+                &[0, 10, 0, 0, 160, 5, 0, 0, 0]
+            );
+        }
+        Ok(())
+    }
+}

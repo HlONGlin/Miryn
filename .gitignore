@@ -1,0 +1,40 @@
+# Rust
+/target
+/dist
+**/*.rs.bk
+*.pdb
+
+# Node / Frontend
+node_modules/
+apps/desktop/dist/
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/gen/*
+!apps/desktop/src-tauri/gen/android/
+
+# Android Gradle & Native Build Artifacts
+apps/desktop/src-tauri/gen/android/.gradle/
+apps/desktop/src-tauri/gen/android/build/
+apps/desktop/src-tauri/gen/android/app/build/
+apps/desktop/src-tauri/gen/android/app/src/main/jniLibs/
+apps/desktop/src-tauri/gen/android/local.properties
+*.apk
+*.aab
+
+# Signing Secrets (NEVER commit)
+*.jks
+*.keystore
+*.p12
+*signing.local.properties
+
+# SQLite / Runtime data
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.local
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

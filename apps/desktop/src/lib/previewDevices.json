@@ -1,0 +1,7 @@
+[
+  {"id":"dev-win11","name":"Workstation-Win11","os":"Windows 11","osType":"windows","status":"online","code":"MRN-391-042","route":"P2P 直连","routeKind":"p2p","latency":"9ms","fps":"120 FPS","spec":"4K 120Hz · NVENC","hasDesktop":true,"hasSsh":false,"source":"sample"},
+  {"id":"dev-ubuntu","name":"Dev-Ubuntu-GPU","os":"Ubuntu Wayland","osType":"linux","status":"online","code":"MRN-518-204","route":"P2P 直连","routeKind":"p2p","latency":"14ms","fps":"60 FPS","spec":"PipeWire · VA-API","hasDesktop":true,"hasSsh":true,"source":"sample"},
+  {"id":"dev-debian","name":"Prod-Debian-Edge","os":"Debian Headless","osType":"linux","status":"online","code":"MRN-704-881","route":"中继加速","routeKind":"relay","latency":"28ms","fps":"—","spec":"无桌面终端","hasDesktop":false,"hasSsh":true,"source":"sample"},
+  {"id":"dev-nas","name":"Studio-NAS-Win","os":"Windows 10 Pro","osType":"windows","status":"offline","code":"MRN-629-115","route":"上次在线 2小时前","routeKind":"offline","latency":"","fps":"60 FPS","spec":"支持 WOL 局域网唤醒","hasDesktop":true,"hasSsh":false,"source":"sample"},
+  {"id":"dev-arch","name":"Lab-Arch-Box","os":"Arch Linux X11","osType":"linux","status":"online","code":"MRN-215-673","route":"Tailscale 发现","routeKind":"p2p","latency":"18ms","fps":"60 FPS","spec":"XShm · NVENC","hasDesktop":true,"hasSsh":true,"source":"sample"}
+]

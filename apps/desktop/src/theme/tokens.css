@@ -1,0 +1,92 @@
+/* ========================================================================
+   1. DESIGN TOKENS — LIGHT (极简素白) & DARK (曜石琉璃)
+   ======================================================================== */
+:root {
+  --bg-canvas: #F8F9FA;
+  --bg-sidebar: #F3F4F6;
+  --bg-card: #FFFFFF;
+  --bg-card-hover: #FAFAFB;
+  --bg-subtle: #F3F4F6;
+  --bg-pill: #F4F4F5;
+  --border: #E4E4E7;
+  --border-subtle: #ECECEF;
+  --border-strong: #D4D4D8;
+
+  --text-primary: #18181B;
+  --text-secondary: #52525B;
+  --text-muted: #71717A;
+  --text-faint: #A1A1AA;
+
+  --btn-primary-bg: #18181B;
+  --btn-primary-hover: #27272A;
+  --btn-primary-text: #FFFFFF;
+
+  --btn-sec-bg: #FFFFFF;
+  --btn-sec-hover: #F4F4F5;
+  --btn-sec-text: #18181B;
+
+  --emerald: #10B981;
+  --emerald-bg: rgba(16, 185, 129, 0.10);
+  --emerald-border: rgba(16, 185, 129, 0.22);
+
+  --amber: #D97706;
+  --amber-bg: rgba(217, 119, 6, 0.10);
+
+  --azure: #0284C7;
+  --azure-bg: rgba(2, 132, 199, 0.09);
+
+  --danger: #DC2626;
+  --danger-hover: #B91C1C;
+
+  --glass-bg: rgba(255, 255, 255, 0.84);
+  --glass-border: rgba(24, 24, 27, 0.10);
+  --glass-shadow: 0 20px 48px rgba(15, 23, 42, 0.12), 0 2px 8px rgba(15, 23, 42, 0.04);
+
+  --specular: none;
+  --card-shadow: 0 1px 2px rgba(0, 0, 0, 0.025);
+}
+
+[data-theme="dark"] {
+  --bg-canvas: #090A0E;
+  --bg-sidebar: #0D0F14;
+  --bg-card: rgba(18, 20, 26, 0.82);
+  --bg-card-hover: rgba(24, 27, 35, 0.90);
+  --bg-subtle: rgba(255, 255, 255, 0.045);
+  --bg-pill: rgba(255, 255, 255, 0.06);
+  --border: #27272A;
+  --border-subtle: rgba(255, 255, 255, 0.06);
+  --border-strong: #3F3F46;
+
+  --text-primary: #F4F4F5;
+  --text-secondary: #A1A1AA;
+  --text-muted: #71717A;
+  --text-faint: #52525B;
+
+  --btn-primary-bg: #F4F4F5;
+  --btn-primary-hover: #FFFFFF;
+  --btn-primary-text: #090A0E;
+
+  --btn-sec-bg: rgba(255, 255, 255, 0.05);
+  --btn-sec-hover: rgba(255, 255, 255, 0.10);
+  --btn-sec-text: #F4F4F5;
+
+  --emerald: #10B981;
+  --emerald-bg: rgba(16, 185, 129, 0.14);
+  --emerald-border: rgba(16, 185, 129, 0.28);
+
+  --amber: #F59E0B;
+  --amber-bg: rgba(245, 158, 11, 0.14);
+
+  --azure: #38BDF8;
+  --azure-bg: rgba(56, 189, 248, 0.13);
+
+  --danger: #E11D48;
+  --danger-hover: #BE123C;
+
+  --glass-bg: rgba(18, 20, 26, 0.82);
+  --glass-border: rgba(255, 255, 255, 0.11);
+  --glass-shadow: 0 24px 64px rgba(0, 0, 0, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.07);
+
+  --specular: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  --card-shadow: 0 4px 16px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
