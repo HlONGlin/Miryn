@@ -93,10 +93,58 @@ impl LanInterface {
 }
 
 #[cfg(not(target_os = "android"))]
+fn is_zerotier_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.contains("zerotier")
+        || name.strip_prefix("zt").is_some_and(|suffix| {
+            (8..=13).contains(&suffix.len())
+                && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        })
+}
+
+#[cfg(not(any(target_os = "android", windows)))]
+fn is_zerotier(interface: &netdev::Interface) -> bool {
+    std::iter::once(interface.name.as_str())
+        .chain(interface.friendly_name.as_deref())
+        .chain(interface.description.as_deref())
+        .any(is_zerotier_name)
+}
+
+#[cfg(not(any(target_os = "android", windows)))]
+pub fn zerotier_interface_addresses() -> Vec<(std::net::IpAddr, u8)> {
+    netdev::get_interfaces()
+        .into_iter()
+        .filter(|interface| interface.is_up() && is_zerotier(interface))
+        .flat_map(|interface| {
+            interface
+                .ipv4
+                .into_iter()
+                .map(|address| {
+                    (
+                        address.addr().into(),
+                        address.netmask().to_bits().count_ones() as u8,
+                    )
+                })
+                .chain(interface.ipv6.into_iter().map(|address| {
+                    (
+                        address.addr().into(),
+                        address.netmask().to_bits().count_ones() as u8,
+                    )
+                }))
+        })
+        .collect()
+}
+
+#[cfg(not(any(target_os = "android", windows)))]
 pub fn local_lan_interfaces() -> Vec<LanInterface> {
     netdev::get_interfaces()
         .into_iter()
-        .filter(|interface| interface.is_up() && interface.is_broadcast() && !interface.is_tun())
+        .filter(|interface| {
+            interface.is_up()
+                && interface.is_broadcast()
+                && !interface.is_tun()
+                && !is_zerotier(interface)
+        })
         .flat_map(|interface| {
             let mac = interface
                 .mac_addr
@@ -113,6 +161,86 @@ pub fn local_lan_interfaces() -> Vec<LanInterface> {
             })
         })
         .collect()
+}
+
+#[cfg(windows)]
+fn windows_adapter_addresses(
+    adapter: &ipconfig::Adapter,
+) -> impl Iterator<Item = (std::net::IpAddr, u8)> + '_ {
+    use std::net::IpAddr;
+    adapter.ip_addresses().iter().map(|&ip| {
+        let prefix = adapter
+            .prefixes()
+            .iter()
+            .filter_map(|&(network, prefix)| {
+                let matches = match (ip, network) {
+                    (IpAddr::V4(ip), IpAddr::V4(network)) if (1..=32).contains(&prefix) => {
+                        (ip.to_bits() ^ network.to_bits()).leading_zeros() >= prefix
+                    }
+                    (IpAddr::V6(ip), IpAddr::V6(network)) if (1..=128).contains(&prefix) => {
+                        (ip.to_bits() ^ network.to_bits()).leading_zeros() >= prefix
+                    }
+                    _ => false,
+                };
+                matches.then_some(prefix)
+            })
+            .min()
+            .unwrap_or(if ip.is_ipv4() { 32 } else { 128 });
+        (ip, prefix as u8)
+    })
+}
+
+#[cfg(windows)]
+fn windows_adapters() -> impl Iterator<Item = ipconfig::Adapter> {
+    // Read adapter addresses and gateways without resolving the gateway MAC via ARP.
+    ipconfig::get_adapters()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|adapter| adapter.oper_status() == ipconfig::OperStatus::IfOperStatusUp)
+}
+
+#[cfg(windows)]
+fn windows_zerotier(adapter: &ipconfig::Adapter) -> bool {
+    [
+        adapter.adapter_name(),
+        adapter.friendly_name(),
+        adapter.description(),
+    ]
+    .into_iter()
+    .any(is_zerotier_name)
+}
+
+#[cfg(windows)]
+pub fn zerotier_interface_addresses() -> Vec<(std::net::IpAddr, u8)> {
+    windows_adapters()
+        .filter(windows_zerotier)
+        .flat_map(|adapter| windows_adapter_addresses(&adapter).collect::<Vec<_>>())
+        .collect()
+}
+
+#[cfg(windows)]
+pub fn local_lan_interfaces() -> Vec<LanInterface> {
+    use std::net::IpAddr;
+    let mut interfaces = Vec::new();
+    for adapter in windows_adapters().filter(|adapter| {
+        matches!(
+            adapter.if_type(),
+            ipconfig::IfType::EthernetCsmacd | ipconfig::IfType::Ieee80211
+        ) && !windows_zerotier(adapter)
+    }) {
+        let mac = adapter
+            .physical_address()
+            .and_then(|mac| <[u8; 6]>::try_from(mac).ok())
+            .filter(|mac| *mac != [0; 6] && mac[0] & 1 == 0);
+        let has_gateway = !adapter.gateways().is_empty();
+        interfaces.extend(
+            windows_adapter_addresses(&adapter).filter_map(|(ip, prefix)| {
+                let IpAddr::V4(ip) = ip else { return None };
+                LanInterface::new(ip, u32::MAX << (32 - prefix), mac, has_gateway)
+            }),
+        );
+    }
+    interfaces
 }
 
 #[cfg(target_os = "android")]

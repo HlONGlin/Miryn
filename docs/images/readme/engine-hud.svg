@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 248" width="1200" height="248" role="img" aria-label="Miryn 核心引擎能力卡片">
+  <defs>
+    <linearGradient id="cardBg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0D1526"/>
+      <stop offset="100%" stop-color="#080D18"/>
+    </linearGradient>
+    <linearGradient id="sparkGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+    <style>
+      .h { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif; font-weight: 700; fill: #F8FAFC; }
+      .t { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif; font-weight: 500; fill: #94A3B8; }
+      .m { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-weight: 600; }
+      @keyframes cursorBlink { 0%, 49% { opacity: 1; } 50%, 100% { opacity: 0; } }
+      @keyframes shieldPulse { 0%, 100% { stroke-opacity: 0.4; } 50% { stroke-opacity: 1; } }
+      @keyframes vddExpand { 0%, 100% { width: 120px; } 50% { width: 214px; } }
+      @keyframes lineShift { to { stroke-dashoffset: -120; } }
+      .cursor { animation: cursorBlink 1.1s steps(1) infinite; }
+      .shield { animation: shieldPulse 2.8s ease-in-out infinite; }
+      .vdd-box { animation: vddExpand 4.2s ease-in-out infinite; }
+      .spark { stroke-dasharray: 240; animation: lineShift 3.5s linear infinite; }
+    </style>
+  </defs>
+
+  <!-- Card 1: 120 FPS DXGI + 4:4:4 -->
+  <g transform="translate(0, 0)">
+    <rect width="286" height="248" rx="18" fill="url(#cardBg)" stroke="#38BDF8" stroke-opacity="0.32" stroke-width="1.4"/>
+    <text x="20" y="34" class="m" font-size="11" fill="#38BDF8">MEDIA ENGINE</text>
+    <text x="20" y="60" class="h" font-size="16">120 FPS · YUV 4:4:4</text>
+    <text x="20" y="82" class="t" font-size="12">Windows DXGI 事件驱动采集</text>
+    <text x="20" y="100" class="t" font-size="12">1ms 高精度时钟 · 多显示器无缝切</text>
+    <!-- Live FPS Sparkline -->
+    <rect x="20" y="122" width="246" height="72" rx="10" fill="#060A13" stroke="#1E293B"/>
+    <path class="spark" d="M32 168 L60 162 L88 156 L116 160 L144 148 L172 152 L200 142 L228 145 L254 138" fill="none" stroke="url(#sparkGrad)" stroke-width="2.4" stroke-linecap="round"/>
+    <text x="32" y="142" class="m" font-size="11" fill="#34D399">118.4 FPS</text>
+    <text x="194" y="184" class="m" font-size="10" fill="#7DD3FC">4:4:4 锐利</text>
+    <text x="20" y="222" class="m" font-size="11" fill="#64748B">NVENC / VA-API / 软编平滑回落</text>
+  </g>
+
+  <!-- Card 2: Super-Screen VDD & Wireless Secondary Display -->
+  <g transform="translate(304, 0)">
+    <rect width="286" height="248" rx="18" fill="url(#cardBg)" stroke="#818CF8" stroke-opacity="0.35" stroke-width="1.4"/>
+    <text x="20" y="34" class="m" font-size="11" fill="#A5B4FC">VIRTUAL DISPLAY</text>
+    <text x="20" y="60" class="h" font-size="16">超级屏 VDD &amp; 无线副屏</text>
+    <text x="20" y="82" class="t" font-size="12">无显示器主机自适应控端分辨率</text>
+    <text x="20" y="100" class="t" font-size="12">支持 1080P / 2K / 4K / 5K 超宽</text>
+    <!-- Expanding Display Animation -->
+    <rect x="20" y="122" width="246" height="72" rx="10" fill="#060A13" stroke="#1E293B"/>
+    <rect class="vdd-box" x="34" y="136" width="120" height="44" rx="6" fill="#6366F1" fill-opacity="0.2" stroke="#818CF8" stroke-width="1.6"/>
+    <text x="44" y="162" class="m" font-size="11" fill="#C4B5FD">5K ULTRA-WIDE</text>
+    <text x="20" y="222" class="m" font-size="11" fill="#64748B">隐私黑屏 · PiP 悬浮小窗 · 音频透传</text>
+  </g>
+
+  <!-- Card 3: Built-in SSH / PTY / Port Forward / SOCKS5 -->
+  <g transform="translate(608, 0)">
+    <rect width="286" height="248" rx="18" fill="url(#cardBg)" stroke="#34D399" stroke-opacity="0.32" stroke-width="1.4"/>
+    <text x="20" y="34" class="m" font-size="11" fill="#34D399">DEV TOOLBOX</text>
+    <text x="20" y="60" class="h" font-size="16">内置 SSH · 转发 · SOCKS5</text>
+    <text x="20" y="82" class="t" font-size="12">零外部工具 · 复用同一 QUIC 隧道</text>
+    <text x="20" y="100" class="t" font-size="12">端口映射 + 本机代理 + 自定义宏键</text>
+    <!-- Terminal Preview -->
+    <rect x="20" y="122" width="246" height="72" rx="10" fill="#060A13" stroke="#1E293B"/>
+    <text x="32" y="146" class="m" font-size="11" fill="#34D399">miryn@host:~$</text>
+    <text x="128" y="146" class="m" font-size="11" fill="#E2E8F0">htop</text>
+    <rect class="cursor" x="160" y="136" width="7" height="12" fill="#34D399"/>
+    <text x="32" y="172" class="m" font-size="10" fill="#64748B">SOCKS5 :10808  ·  TCP 18080→80</text>
+    <text x="20" y="222" class="m" font-size="11" fill="#64748B">支持 Linux 无头服务器直接运维</text>
+  </g>
+
+  <!-- Card 4: Zero-Trust Security + Autostart + Updates -->
+  <g transform="translate(914, 0)">
+    <rect width="286" height="248" rx="18" fill="url(#cardBg)" stroke="#F472B6" stroke-opacity="0.32" stroke-width="1.4"/>
+    <text x="20" y="34" class="m" font-size="11" fill="#F472B6">ZERO-TRUST &amp; OPS</text>
+    <text x="20" y="60" class="h" font-size="16">安全锁屏 · 阅后即焚</text>
+    <text x="20" y="82" class="t" font-size="12">首次连接核对持久 TLS 证书指纹</text>
+    <text x="20" y="100" class="t" font-size="12">Argon2id PIN 锁屏 · 静默开机自启</text>
+    <!-- Pulsing Security Badges -->
+    <rect x="20" y="122" width="246" height="72" rx="10" fill="#060A13" stroke="#1E293B"/>
+    <rect class="shield" x="32" y="136" width="104" height="20" rx="10" fill="#F472B6" fill-opacity="0.14" stroke="#F472B6"/>
+    <text x="84" y="150" text-anchor="middle" class="m" font-size="10" fill="#FBCFE8">TLS 指纹校验</text>
+    <rect x="144" y="136" width="110" height="20" rx="10" fill="#38BDF8" fill-opacity="0.14" stroke="#38BDF8" stroke-opacity="0.6"/>
+    <text x="199" y="150" text-anchor="middle" class="m" font-size="10" fill="#BAE6FD">iroh 随机打洞</text>
+    <text x="32" y="178" class="m" font-size="10" fill="#94A3B8">托盘自启 · 版本检测 · 只读模式</text>
+    <text x="20" y="222" class="m" font-size="11" fill="#64748B">无黑框进程 · 隐私数据纯本地存储</text>
+  </g>
+</svg>

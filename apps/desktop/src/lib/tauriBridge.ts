@@ -69,7 +69,8 @@ export interface Socks5Status {
 }
 export interface MeshEcosystemDiag {
   kind: MeshKind; installed: boolean; running: boolean; connected: boolean; enabled: boolean;
-  selfIp: string | null; peerCount: number; statusText: string; hint: string;
+  selfIp: string | null; directAddress: string | null; broadcast: string | null;
+  peerCount: number; mirynPeerCount: number; statusText: string; hint: string;
 }
 export const defaultEasyTierPeer = '';
 export type BridgeMode = 'auto' | 'lan_direct' | 'ip_direct' | 'easytier_ephemeral' | 'easytier_public_room' | 'iroh_p2p' | MeshKind | 'server_relay';
@@ -169,6 +170,26 @@ export interface FileReceipt { ok: boolean; remotePath: string; sha256: string; 
 export interface DesktopEvent<T> { deviceId: string; value: T }
 export interface RemoteDisplay { index: number; name: string; width: number; height: number; primary: boolean }
 export interface RemoteFileEntry { name: string; path: string; is_dir: boolean; size: number }
+export interface AutostartStatus { supported: boolean; enabled: boolean; detail: string }
+export interface AppVersionInfo {
+  version: string;
+  platform: string;
+  arch: string;
+  repoUrl: string;
+  releasesUrl: string;
+}
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string | null;
+  hasUpdate: boolean;
+  status: 'up_to_date' | 'update_available' | 'unavailable';
+  message: string;
+  releaseName: string | null;
+  releaseNotes: string | null;
+  releaseUrl: string;
+  downloadUrl: string | null;
+  publishedAt: string | null;
+}
 export type MouseButton = 'Left' | 'Right' | 'Middle' | 'Back' | 'Forward';
 export type DesktopInput =
   | { MouseMove: { x: number; y: number; normalized: boolean } }
@@ -346,6 +367,9 @@ export const bridge = {
   },
   probeMeshEcosystem(kind?: MeshKind): Promise<MeshEcosystemDiag[]> {
     return invoke('probe_mesh_ecosystem', { kind });
+  },
+  androidLaunchMeshApp(kind: MeshKind): Promise<void> {
+    return invoke('android_launch_mesh_app', { kind });
   },
   pickWireGuardConf(): Promise<string | null> { return invoke('pick_wireguard_conf'); },
   validateWireGuard(confText: string): Promise<number> { return invoke('validate_wireguard_conf', { confText }); },
@@ -576,6 +600,60 @@ export const bridge = {
   async openFileTransferDir(): Promise<string> {
     if (isNative) return invoke('open_file_transfer_dir');
     return 'Downloads/Miryn';
+  },
+  async getAppVersionInfo(): Promise<AppVersionInfo> {
+    if (isNative) return invoke('get_app_version_info');
+    return {
+      version: '1.1.0',
+      platform: isAndroid ? 'Android' : 'Windows',
+      arch: isAndroid ? 'aarch64' : 'x86_64',
+      repoUrl: 'https://github.com/HlONGlin/Miryn',
+      releasesUrl: 'https://github.com/HlONGlin/Miryn/releases',
+    };
+  },
+  async getAutostartStatus(): Promise<AutostartStatus> {
+    if (isNative) return invoke('get_autostart_status');
+    return {
+      supported: !isAndroid,
+      enabled: false,
+      detail: isAndroid
+        ? '当前平台请在系统应用设置中管理自启动与后台保活'
+        : '开启后开机自动静默启动到系统托盘，随时准备接收远程连接',
+    };
+  },
+  async setAutostartEnabled(enabled: boolean): Promise<AutostartStatus> {
+    if (isNative) return invoke('set_autostart_enabled', { enabled });
+    return {
+      supported: !isAndroid,
+      enabled,
+      detail: enabled
+        ? '已写入当前用户开机启动项，开机后将静默驻留系统托盘'
+        : '开启后开机自动静默启动到系统托盘，随时准备接收远程连接',
+    };
+  },
+  async checkAppUpdate(): Promise<UpdateCheckResult> {
+    if (isNative) return invoke('check_app_update');
+    return {
+      currentVersion: '1.1.0',
+      latestVersion: '1.1.0',
+      hasUpdate: false,
+      status: 'up_to_date',
+      message: '当前已是最新版本（v1.1.0）',
+      releaseName: null,
+      releaseNotes: null,
+      releaseUrl: 'https://github.com/HlONGlin/Miryn/releases',
+      downloadUrl: null,
+      publishedAt: null,
+    };
+  },
+  async openExternalUrl(url: string): Promise<void> {
+    if (isNative) {
+      if (isAndroid) {
+        window.open(url, '_blank', 'noopener,noreferrer');
+      }
+      return invoke('open_external_url', { url });
+    }
+    window.open(url, '_blank', 'noopener,noreferrer');
   },
   fileFromDisk(deviceId: string, localPath: string, transferId: string): Promise<FileReceipt> {
     return invoke('send_file_from_disk', { deviceId, localPath, transferId });

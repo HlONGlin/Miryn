@@ -284,6 +284,16 @@ object MirynNative {
     @JvmStatic fun capture(enabled: Boolean): Boolean = withActivity { it.requestCapture(enabled) }
     @JvmStatic fun pickFile(request: Long, limit: Long): Boolean = withActivity { it.pickDocument(request, limit) }
 
+    @JvmStatic fun meshSnapshot(): String =
+        activity.get()?.let { MeshSnapshot.read(it) } ?: "{}"
+
+    @JvmStatic fun launchApp(packageName: String): Boolean {
+        val view = activity.get() ?: return false
+        if (packageName !in MeshSnapshot.packages.values) return false
+        val intent = view.packageManager.getLaunchIntentForPackage(packageName) ?: return false
+        return withActivity { runCatching { it.startActivity(intent) } }
+    }
+
     @JvmStatic fun accessibilitySettings() {
         withActivity { it.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
     }

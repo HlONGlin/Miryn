@@ -1,6 +1,17 @@
 import { useEffect, useState } from 'react';
-import { ChevronRight, Cpu, FolderOpen, Monitor, Network, Palette, RotateCcw, Sun } from 'lucide-react';
-import { bridge, errorText, isAndroid, isNative, type Chrome, type FileTransferDirInfo, type MeshKind } from '../lib/tauriBridge';
+import { ChevronRight, Cpu, Download, ExternalLink, FolderOpen, Info, Monitor, Network, Palette, RefreshCw, RotateCcw, Sun } from 'lucide-react';
+import {
+  bridge,
+  errorText,
+  isAndroid,
+  isNative,
+  type AppVersionInfo,
+  type AutostartStatus,
+  type Chrome,
+  type FileTransferDirInfo,
+  type MeshKind,
+  type UpdateCheckResult,
+} from '../lib/tauriBridge';
 import { meshLabels, useMirynStore } from '../stores/useMirynStore';
 import { MirynLogo } from './MirynLogo';
 import { MobileSettingGroup, MobileSettingRow, SettingsEnhancements } from './SettingsEnhancements';
@@ -23,10 +34,48 @@ export function SettingsView() {
   const [transferDir, setTransferDir] = useState<FileTransferDirInfo | null>(null);
   const [dirBusy, setDirBusy] = useState(false);
   const [dirSheet, setDirSheet] = useState(false);
+  const [autostart, setAutostart] = useState<AutostartStatus | null>(null);
+  const [autostartBusy, setAutostartBusy] = useState(false);
+  const [versionInfo, setVersionInfo] = useState<AppVersionInfo | null>(null);
+  const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
 
   useEffect(() => {
     void bridge.getFileTransferDir().then(setTransferDir).catch(() => {});
+    void bridge.getAppVersionInfo().then(setVersionInfo).catch(() => {});
+    if (!isAndroid) {
+      void bridge.getAutostartStatus().then(setAutostart).catch(() => {});
+    }
   }, []);
+
+  async function toggleAutostart() {
+    if (autostartBusy || !autostart?.supported) return;
+    setAutostartBusy(true);
+    try {
+      const next = await bridge.setAutostartEnabled(!autostart.enabled);
+      setAutostart(next);
+      notify(next.enabled ? '已开启开机自启动（静默驻留托盘）' : '已关闭开机自启动');
+    } catch (error) { notify(errorText(error)); }
+    finally { setAutostartBusy(false); }
+  }
+
+  async function checkUpdate() {
+    if (checkingUpdate) return;
+    setCheckingUpdate(true);
+    try {
+      const result = await bridge.checkAppUpdate();
+      setUpdateResult(result);
+      notify(result.message);
+    } catch (error) { notify(errorText(error)); }
+    finally { setCheckingUpdate(false); }
+  }
+
+  async function openReleaseLink(url: string) {
+    try {
+      await bridge.openExternalUrl(url);
+      if (isAndroid) notify('已尝试打开浏览器并复制下载链接');
+    } catch (error) { notify(errorText(error)); }
+  }
 
   async function pickTransferDir() {
     if (isAndroid) { setDirSheet(true); return; }
@@ -109,6 +158,34 @@ export function SettingsView() {
       <button type="button" className="btn btn-secondary" aria-label="打开组网配置"
         onClick={() => useMirynStore.getState().openMeshWizard()}><ChevronRight size={18} /></button>
     </MobileSettingRow>} />
+    <MobileSettingGroup title="关于与更新">
+      <MobileSettingRow
+        icon={Info}
+        title={versionInfo ? `Miryn v${versionInfo.version}` : 'Miryn 版本'}
+        description={versionInfo ? `${versionInfo.platform} · ${versionInfo.arch}` : '正在读取版本信息…'}
+      >
+        <button type="button" className="btn btn-secondary" disabled={checkingUpdate} onClick={() => void checkUpdate()}>
+          <RefreshCw size={14} className={checkingUpdate ? 'spin' : undefined} /> {checkingUpdate ? '检查中…' : '检查更新'}
+        </button>
+      </MobileSettingRow>
+      {updateResult && <div className="android-setting-folder">
+        <div className="setting-desc" style={{ marginBottom: '8px', color: updateResult.hasUpdate ? 'var(--accent)' : undefined }}>
+          {updateResult.message}
+        </div>
+        {updateResult.releaseNotes && <div className="setting-desc" style={{ marginBottom: '8px', whiteSpace: 'pre-wrap' }}>
+          {updateResult.releaseNotes}
+        </div>}
+        <div className="workbench-actions">
+          <button
+            type="button"
+            className={updateResult.hasUpdate ? 'btn btn-primary' : 'btn btn-secondary'}
+            onClick={() => void openReleaseLink(updateResult.downloadUrl || updateResult.releaseUrl)}
+          >
+            {updateResult.hasUpdate ? <><Download size={14} /> 前往下载</> : <><ExternalLink size={14} /> 打开发行页</>}
+          </button>
+        </div>
+      </div>}
+    </MobileSettingGroup>
     {dirSheet && <FileTransferDirectorySheet onClose={() => setDirSheet(false)} onSaved={(info) => {
       setTransferDir(info);
       notify(`文件快传目录已更新 · ${info.dir}`);
@@ -119,8 +196,18 @@ export function SettingsView() {
     <section className="view active" id="view-settings">
         <div>
           <h2 className="section-title">{isAndroid ? '我的' : '偏好设置'}</h2>
-          {!isAndroid && <p className="section-sub">窗口外观风格、文件快传目录、外部组网生态与硬件编码策略</p>}
+          {!isAndroid && <p className="section-sub">开机自启、文件快传目录、窗口外观、外部组网生态与版本更新</p>}
         </div>
+
+        {!isAndroid && autostart?.supported && <div className="panel-card">
+          <div className="setting-row" style={{"padding":0,"border":"none"}}>
+            <div>
+              <div className="setting-title">开机自启动</div>
+              <div className="setting-desc">{autostart.detail}</div>
+            </div>
+            <Switch on={autostart.enabled} label="开机自启动" onClick={() => void toggleAutostart()} />
+          </div>
+        </div>}
 
         <div className="panel-card">
           <div className="setting-row" style={{"padding":0,"border":"none"}}>
@@ -262,6 +349,47 @@ export function SettingsView() {
           </div>
         </div>
         <SettingsEnhancements />
+
+        <div className="panel-card">
+          <div className="setting-row" style={{"padding":0,"border":"none"}}>
+            <div style={{"display":"flex","alignItems":"center","gap":"12px","minWidth":0}}>
+              <MirynLogo size={32} backed />
+              <div style={{"minWidth":0}}>
+                <div className="setting-title" style={{"display":"flex","alignItems":"center","gap":"8px","flexWrap":"wrap"}}>
+                  <span>Miryn</span>
+                  <span className="mono" style={{"fontSize":"12px","padding":"2px 8px","borderRadius":"999px","background":"var(--surface-2)","border":"1px solid var(--border)"}}>
+                    v{versionInfo?.version ?? '1.1.0'}
+                  </span>
+                  {versionInfo && <span className="setting-desc" style={{"fontSize":"12px"}}>
+                    {versionInfo.platform} · {versionInfo.arch}
+                  </span>}
+                </div>
+                <div className="setting-desc">
+                  {updateResult ? updateResult.message : '查看当前版本号并检查 GitHub 最新发行版更新'}
+                </div>
+              </div>
+            </div>
+            <div style={{"display":"flex","gap":"8px","flexWrap":"wrap","flexShrink":0}}>
+              <button type="button" className="btn btn-secondary" disabled={checkingUpdate} onClick={() => void checkUpdate()}>
+                <RefreshCw size={13} className={checkingUpdate ? 'spin' : undefined} /> {checkingUpdate ? '检查中…' : '检查更新'}
+              </button>
+              {updateResult && (updateResult.hasUpdate || updateResult.status === 'unavailable') && (
+                <button
+                  type="button"
+                  className={updateResult.hasUpdate ? 'btn btn-primary' : 'btn btn-ghost'}
+                  onClick={() => void openReleaseLink(updateResult.downloadUrl || updateResult.releaseUrl)}
+                >
+                  {updateResult.hasUpdate ? <><Download size={13} /> 前往下载</> : <><ExternalLink size={13} /> 打开发行页</>}
+                </button>
+              )}
+            </div>
+          </div>
+          {updateResult?.releaseNotes && (
+            <div className="setting-desc" style={{"marginTop":"10px","paddingTop":"10px","borderTop":"1px solid var(--border)","whiteSpace":"pre-wrap"}}>
+              {updateResult.releaseNotes}
+            </div>
+          )}
+        </div>
       </section>
   );
 }

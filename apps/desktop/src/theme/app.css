@@ -1815,6 +1815,44 @@ button:active:not(:disabled) {
   min-width: 0;
 }
 
+.mesh-ecosystem-card { min-width: 0; }
+.mesh-health-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: var(--bg-secondary, rgba(128, 128, 128, .13));
+  color: var(--text-secondary, inherit);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.mesh-health-badge::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.mesh-health-badge[data-status="connected"] { color: #147342; background: #e3f4e9; }
+.mesh-health-badge[data-status="installed"] { color: #885206; background: #fff0d5; }
+[data-theme="dark"] .mesh-health-badge[data-status="connected"] { color: #92dfae; background: #173729; }
+[data-theme="dark"] .mesh-health-badge[data-status="installed"] { color: #f6c778; background: #3b2d15; }
+.mesh-direct-address {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  border: 1px solid var(--border, rgba(128, 128, 128, .25));
+  border-radius: 12px;
+}
+.mesh-direct-address > div { min-width: 0; }
+.mesh-direct-address code { display: block; overflow-wrap: anywhere; margin-top: 3px; }
+.mesh-direct-address > button { flex: 0 0 auto; }
+[data-platform="android"] .mesh-ecosystem-card { border-radius: 18px; }
+[data-platform="android"] .mesh-ecosystem-card .btn { min-height: 44px; }
+
 .workbench-field {
   font-size: 12px;
   color: var(--text-secondary);

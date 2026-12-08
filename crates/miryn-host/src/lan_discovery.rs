@@ -1,6 +1,6 @@
 use std::{
-    collections::HashMap,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    collections::{HashMap, HashSet},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     time::Duration,
 };
 
@@ -49,6 +49,68 @@ pub struct LanDiscoveredPeer {
 impl LanDiscoveredPeer {
     pub fn address(&self) -> SocketAddr {
         SocketAddr::new(self.peer_ip, self.quic_port)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiscoverySubnet {
+    pub ip: Ipv4Addr,
+    pub prefix: u8,
+}
+
+impl DiscoverySubnet {
+    fn mask(self) -> Option<u32> {
+        (1..=32)
+            .contains(&self.prefix)
+            .then(|| u32::MAX << (32 - self.prefix))
+    }
+
+    pub fn contains(self, ip: Ipv4Addr) -> bool {
+        self.mask()
+            .is_some_and(|mask| u32::from(self.ip) & mask == u32::from(ip) & mask)
+    }
+
+    pub fn broadcast(self) -> Option<Ipv4Addr> {
+        if self.prefix >= 31 || !usable_discovery_ip(self.ip.into()) {
+            return None;
+        }
+        Some(Ipv4Addr::from(u32::from(self.ip) | !self.mask()?))
+    }
+
+    pub fn small_subnet_hosts(self) -> impl Iterator<Item = IpAddr> {
+        let range = self
+            .broadcast()
+            .filter(|_| self.prefix >= 24)
+            .map(|broadcast| {
+                let last = u32::from(broadcast);
+                let first = u32::from(self.ip) & self.mask().expect("valid broadcast mask");
+                first + 1..last
+            });
+        range
+            .into_iter()
+            .flatten()
+            .map(Ipv4Addr::from)
+            .filter(move |ip| *ip != self.ip && usable_discovery_ip((*ip).into()))
+            .map(IpAddr::V4)
+    }
+}
+
+pub fn usable_discovery_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => {
+            !ip.is_loopback()
+                && !ip.is_unspecified()
+                && !ip.is_multicast()
+                && !ip.is_link_local()
+                && !ip.is_broadcast()
+                && !matches!(ip.octets(), [198, 18..=19, ..])
+        }
+        IpAddr::V6(ip) => {
+            !ip.is_loopback()
+                && !ip.is_unspecified()
+                && !ip.is_multicast()
+                && !ip.is_unicast_link_local()
+        }
     }
 }
 
@@ -101,20 +163,39 @@ pub(crate) async fn listen_lan_discovery(
     let port = discovery_port();
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).await?;
     socket.set_broadcast(true)?;
-    listen(
-        socket,
-        info,
-        quic_port,
-        SocketAddr::from((Ipv4Addr::BROADCAST, port)),
-    )
-    .await
+    let ipv6 = async {
+        let socket = socket2::Socket::new(
+            socket2::Domain::IPV6,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )?;
+        socket.set_only_v6(true)?;
+        socket.set_nonblocking(true)?;
+        socket.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)).into())?;
+        listen(
+            UdpSocket::from_std(socket.into())?,
+            info.clone(),
+            quic_port,
+            None,
+        )
+        .await
+    };
+    tokio::select! {
+        result = listen(socket, info.clone(), quic_port, Some(SocketAddr::from((Ipv4Addr::BROADCAST, port)))) => result,
+        () = async {
+            if let Err(error) = ipv6.await {
+                tracing::debug!(%error, "IPv6 discovery unavailable");
+            }
+            std::future::pending::<()>().await;
+        } => unreachable!(),
+    }
 }
 
 async fn listen(
     socket: UdpSocket,
     info: DirectPeerInfo,
     quic_port: u16,
-    broadcast: SocketAddr,
+    broadcast: Option<SocketAddr>,
 ) -> anyhow::Result<()> {
     let mut interval = time::interval(Duration::from_secs(8));
     interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -126,10 +207,15 @@ async fn listen(
         let (addr, nonce) = tokio::select! {
             _ = interval.tick() => {
                 interfaces = local_lan_interfaces();
+                let Some(broadcast) = broadcast else { continue };
                 (broadcast, Uuid::nil())
             }
             received = socket.recv_from(&mut buffer) => {
-                let (len, sender) = received?;
+                let (len, sender) = match received {
+                    Ok(packet) => packet,
+                    Err(error) if is_unreachable_datagram(&error) => continue,
+                    Err(error) => return Err(error.into()),
+                };
                 match decode(&buffer[..len]) {
                     Some(LanDiscoveryPacket::Probe { from_device_id, nonce, .. })
                         if from_device_id != info.device_id => (sender, nonce),
@@ -137,10 +223,10 @@ async fn listen(
                 }
             }
         };
-        let targets = if addr == broadcast {
-            let mut list = vec![broadcast];
+        let targets = if Some(addr) == broadcast {
+            let mut list = vec![addr];
             for interface in &interfaces {
-                let target = SocketAddr::from((interface.broadcast, broadcast.port()));
+                let target = SocketAddr::from((interface.broadcast, addr.port()));
                 if !list.contains(&target) {
                     list.push(target);
                 }
@@ -180,11 +266,12 @@ pub async fn discover_lan_peers(
             discover_on_interface(
                 &id,
                 listen_wait,
-                local_ip,
+                local_ip.into(),
                 vec![
                     SocketAddr::from((bcast_ip, port)),
                     SocketAddr::from((Ipv4Addr::BROADCAST, port)),
                 ],
+                false,
             )
             .await
         });
@@ -194,8 +281,9 @@ pub async fn discover_lan_peers(
         discover_on_interface(
             &id,
             listen_wait,
-            Ipv4Addr::UNSPECIFIED,
+            Ipv4Addr::UNSPECIFIED.into(),
             vec![SocketAddr::from((Ipv4Addr::BROADCAST, port))],
+            false,
         )
         .await
     });
@@ -218,23 +306,75 @@ pub async fn discover_lan_peers(
     peers.into_values().collect()
 }
 
+pub async fn discover_subnet_peers(
+    id: &str,
+    wait: Duration,
+    subnets: &[DiscoverySubnet],
+) -> Vec<LanDiscoveredPeer> {
+    let mut probes = JoinSet::new();
+    for subnet in subnets.iter().copied() {
+        let Some(broadcast) = subnet.broadcast() else {
+            continue;
+        };
+        let target = SocketAddr::from((broadcast, discovery_port()));
+        let id = id.to_owned();
+        probes.spawn(async move {
+            let mut peers = discover_on_interface(&id, wait, subnet.ip.into(), vec![target], false)
+                .await.unwrap_or_default();
+            peers.retain(|peer| matches!(peer.peer_ip, IpAddr::V4(ip) if ip != subnet.ip && subnet.contains(ip)));
+            peers
+        });
+    }
+    let mut peers = Vec::new();
+    while let Some(result) = probes.join_next().await {
+        peers.extend(result.unwrap_or_default());
+    }
+    peers
+}
+
+pub async fn probe_discovery_ips(
+    id: &str,
+    wait: Duration,
+    addresses: impl IntoIterator<Item = IpAddr>,
+) -> Vec<LanDiscoveredPeer> {
+    let mut seen = HashSet::new();
+    let targets = addresses
+        .into_iter()
+        .filter(|ip| usable_discovery_ip(*ip) && seen.insert(*ip))
+        .map(|ip| SocketAddr::new(ip, discovery_port()));
+    let (v4, v6) = targets.partition(SocketAddr::is_ipv4);
+    let (peers, more) = tokio::join!(
+        discover_on_interface(id, wait, Ipv4Addr::UNSPECIFIED.into(), v4, true),
+        discover_on_interface(id, wait, Ipv6Addr::UNSPECIFIED.into(), v6, true)
+    );
+    let mut peers = peers.unwrap_or_default();
+    peers.extend(more.unwrap_or_default());
+    peers
+}
+
 #[cfg(test)]
 async fn discover(
     id: &str,
     wait: Duration,
     target: SocketAddr,
 ) -> anyhow::Result<Vec<LanDiscoveredPeer>> {
-    discover_on_interface(id, wait, Ipv4Addr::UNSPECIFIED, vec![target]).await
+    discover_on_interface(id, wait, Ipv4Addr::UNSPECIFIED.into(), vec![target], true).await
 }
 
 async fn discover_on_interface(
     id: &str,
     wait: Duration,
-    bind_ip: Ipv4Addr,
+    bind_ip: IpAddr,
     targets: Vec<SocketAddr>,
+    unicast: bool,
 ) -> anyhow::Result<Vec<LanDiscoveredPeer>> {
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
     let socket = UdpSocket::bind((bind_ip, 0)).await?;
-    socket.set_broadcast(true)?;
+    if !unicast && bind_ip.is_ipv4() {
+        socket.set_broadcast(true)?;
+    }
     let nonce = Uuid::new_v4();
     let data = serde_json::to_vec(&LanDiscoveryPacket::Probe {
         protocol: LAN_DISCOVERY_PROTOCOL.into(),
@@ -244,12 +384,17 @@ async fn discover_on_interface(
     let started = Instant::now();
     let deadline = started + wait;
     let mut sent = false;
+    let mut expected = HashMap::new();
     for target in targets {
+        let send_time = Instant::now();
         if time::timeout_at(deadline, socket.send_to(&data, target))
             .await
             .is_ok_and(|sent| sent.is_ok())
         {
             sent = true;
+            if unicast {
+                expected.insert(target, send_time);
+            }
         }
     }
     if !sent {
@@ -261,7 +406,11 @@ async fn discover_on_interface(
         let Ok(result) = time::timeout_at(deadline, socket.recv_from(&mut buffer)).await else {
             break;
         };
-        let (len, sender) = result?;
+        let (len, sender) = match result {
+            Ok(packet) => packet,
+            Err(error) if is_unreachable_datagram(&error) => continue,
+            Err(error) => return Err(error.into()),
+        };
         if let Some(LanDiscoveryPacket::Announce {
             peer,
             quic_port,
@@ -274,8 +423,16 @@ async fn discover_on_interface(
                 && !sender.ip().is_unspecified()
                 && !sender.ip().is_multicast()
             {
+                let probe_started = if unicast {
+                    let Some(sent_at) = expected.remove(&sender) else {
+                        continue;
+                    };
+                    sent_at
+                } else {
+                    started
+                };
                 peers
-                    .entry(peer.device_id.clone())
+                    .entry((peer.device_id.clone(), sender.ip()))
                     .or_insert_with(|| LanDiscoveredPeer {
                         mac_address: peer
                             .mac_address
@@ -286,12 +443,23 @@ async fn discover_on_interface(
                         info: peer,
                         peer_ip: sender.ip(),
                         quic_port,
-                        rtt_ms: started.elapsed().as_millis().min(u32::MAX as u128) as u32,
+                        rtt_ms: probe_started.elapsed().as_millis().min(u32::MAX as u128) as u32,
                     });
+                if unicast && expected.is_empty() {
+                    break;
+                }
             }
         }
     }
     Ok(peers.into_values().collect())
+}
+
+fn is_unreachable_datagram(error: &std::io::Error) -> bool {
+    // Winsock can report an ICMP error for a previous datagram on recv_from.
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionRefused
+    )
 }
 
 pub fn local_lan_ipv4s() -> Vec<String> {
@@ -347,6 +515,29 @@ mod tests {
         assert!(decode(&[b' '; MAX_PACKET + 1]).is_none());
     }
 
+    #[test]
+    fn directed_broadcast_requires_a_real_interface_and_prefix() {
+        let mut subnet = DiscoverySubnet {
+            ip: Ipv4Addr::new(10, 209, 214, 172),
+            prefix: 24,
+        };
+        assert_eq!(subnet.broadcast(), Some(Ipv4Addr::new(10, 209, 214, 255)));
+        assert_eq!(subnet.small_subnet_hosts().count(), 253);
+        assert!(!subnet
+            .small_subnet_hosts()
+            .any(|address| address == IpAddr::V4(subnet.ip)));
+        assert!(subnet.contains(Ipv4Addr::new(10, 209, 214, 116)));
+        assert!(!subnet.contains(Ipv4Addr::new(10, 209, 215, 116)));
+        for prefix in [0, 31, 32, 33] {
+            subnet.prefix = prefix;
+            assert!(subnet.broadcast().is_none());
+        }
+        subnet.prefix = 15;
+        subnet.ip = Ipv4Addr::new(198, 19, 0, 1);
+        assert!(subnet.broadcast().is_none());
+        assert_eq!(subnet.small_subnet_hosts().count(), 0);
+    }
+
     #[tokio::test]
     async fn unicast_reply_echoes_probe_and_excludes_self() -> anyhow::Result<()> {
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
@@ -395,7 +586,7 @@ mod tests {
                 ..
             })
         ));
-        let listener = tokio::spawn(listen(socket, info, 14435, addr));
+        let listener = tokio::spawn(listen(socket, info, 14435, Some(addr)));
         let result = async {
             let unrelated = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
             unrelated.send_to(&[0; 4096], addr).await?;

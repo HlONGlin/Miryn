@@ -352,7 +352,7 @@ async fn socket_preflight(
         .await
         .with_context(|| format!("无法探测 {address} 上的 Miryn 宿主"))?;
     if let Some((id, _)) = expected {
-        ensure!(id == info.device_id, "远端设备码与局域网公告不一致");
+        ensure!(id == info.device_id, "远端设备码与发现公告不一致");
     }
     let target = DirectTarget::Socket {
         address,
@@ -439,15 +439,16 @@ pub async fn preflight(
     bootstrap_peer: Option<&str>,
     saved_device_id: Option<&str>,
 ) -> Result<PreflightResult> {
-    let (result, resolved_input) = if let Some(id) = saved_device_id {
-        let record = state
-            .saved_devices()
-            .await
-            .into_iter()
-            .find(|record| record.id == id)
-            .context("找不到已保存设备")?;
+    let id = saved_device_id.unwrap_or(input);
+    let record = state
+        .saved_devices()
+        .await
+        .into_iter()
+        .find(|record| record.id == id);
+    let (result, resolved_input) = if let Some(record) = record {
         preflight_saved(state, &record, api_token, bootstrap_peer).await?
     } else {
+        ensure!(saved_device_id.is_none(), "找不到已保存设备");
         (
             preflight_input(state, input, api_token, bootstrap_peer, None).await?,
             input.to_owned(),
@@ -515,6 +516,23 @@ async fn preflight_saved(
             }
         }
     }
+    for (kind, peer) in state.mesh_peers(&record.id).await {
+        let pin = record
+            .fingerprint
+            .as_deref()
+            .unwrap_or(&peer.info.cert_sha256);
+        if let Ok(result) = socket_preflight(
+            peer.address(),
+            DirectKind::Mesh(kind),
+            Some((&record.id, pin)),
+        )
+        .await
+        {
+            if verify_saved_peer(record, &result).is_ok() {
+                return Ok((result, peer.address().to_string()));
+            }
+        }
+    }
     let primary = preflight_input(
         state,
         &record.target_input,
@@ -569,6 +587,18 @@ async fn preflight_target(
 ) -> Result<PreflightResult> {
     if let Ok(device) = state.device(input).await {
         if device.source == "mesh" {
+            let peers = state.mesh_peers(&device.id).await;
+            if let Some((kind, peer)) = peers.first() {
+                return socket_preflight(
+                    peer.address(),
+                    DirectKind::Mesh(*kind),
+                    Some((&device.id, &peer.info.cert_sha256)),
+                )
+                .await;
+            }
+            if device.id.len() == 9 && device.id.bytes().all(|byte| byte.is_ascii_digit()) {
+                bail!("组网设备已离线，请刷新设备列表");
+            }
             let ip = device
                 .lan_ips
                 .first()
@@ -611,7 +641,13 @@ async fn preflight_target(
         }
     }
     let parsed = match parse_target(input, None)? {
-        TargetInput::Address(address, link) => return socket_preflight(address, link, None).await,
+        TargetInput::Address(address, link) => {
+            let link = state
+                .mesh_kind_for_ip(address.ip())
+                .await
+                .map_or(link, DirectKind::Mesh);
+            return socket_preflight(address, link, None).await;
+        }
         TargetInput::Iroh(ticket) => {
             let started = Instant::now();
             let info = probe_iroh_room(&ticket).await?;
@@ -658,6 +694,14 @@ async fn preflight_target(
             return socket_preflight(
                 peer.address(),
                 DirectKind::Lan,
+                Some((&parsed.device_id, &peer.info.cert_sha256)),
+            )
+            .await;
+        }
+        if let Some((kind, peer)) = state.mesh_peers(&parsed.device_id).await.into_iter().next() {
+            return socket_preflight(
+                peer.address(),
+                DirectKind::Mesh(kind),
                 Some((&parsed.device_id, &peer.info.cert_sha256)),
             )
             .await;

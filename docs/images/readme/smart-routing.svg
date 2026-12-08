@@ -1,0 +1,116 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-label="Miryn 智能多链路自动选路与外部组网协同">
+  <defs>
+    <linearGradient id="bg2" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#080D18"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="laneActive" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#10B981" stop-opacity="0.12"/>
+      <stop offset="50%" stop-color="#10B981" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#06B6D4" stop-opacity="0.12"/>
+    </linearGradient>
+    <filter id="glow2" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="3" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <style>
+      .h { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif; font-weight: 700; fill: #F8FAFC; }
+      .t { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif; font-weight: 500; fill: #CBD5E1; }
+      .m { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-weight: 600; }
+      @keyframes flow { to { stroke-dashoffset: -36; } }
+      @keyframes scanBar {
+        0% { transform: translateY(0px); opacity: 0.9; }
+        25% { transform: translateY(56px); opacity: 0.9; }
+        50% { transform: translateY(112px); opacity: 0.9; }
+        75% { transform: translateY(168px); opacity: 0.9; }
+        100% { transform: translateY(0px); opacity: 0.9; }
+      }
+      .dash-fast { stroke-dasharray: 6 6; animation: flow 1.5s linear infinite; }
+      .dash-med { stroke-dasharray: 6 6; animation: flow 2.4s linear infinite; }
+      .dash-slow { stroke-dasharray: 5 7; animation: flow 3.2s linear infinite; }
+      .scanner { animation: scanBar 8s ease-in-out infinite; }
+    </style>
+  </defs>
+
+  <rect width="1200" height="320" rx="20" fill="url(#bg2)" stroke="#1E293B" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="34" y="38" class="h" font-size="16">智能多链路引擎 · Happy Eyeballs 竞速与 20s 守护自愈</text>
+  <text x="34" y="58" class="t" font-size="12" fill="#94A3B8">自动记住每台设备最多 6 条历史可达路径 · 局域网优先，跨网无缝切换 Tailscale / ZeroTier / 免服 P2P / 自建中继</text>
+
+  <!-- Left Controller Node -->
+  <g transform="translate(34, 118)">
+    <rect width="176" height="120" rx="16" fill="#0B1324" stroke="#38BDF8" stroke-opacity="0.45" stroke-width="1.5"/>
+    <text x="20" y="34" class="m" font-size="11" fill="#38BDF8">CONTROLLER</text>
+    <text x="20" y="60" class="h" font-size="16">主控端</text>
+    <text x="20" y="82" class="t" font-size="12" fill="#94A3B8">PC / Android</text>
+    <text x="20" y="102" class="m" font-size="11" fill="#34D399">● 一键直连</text>
+  </g>
+
+  <!-- Right Target Node -->
+  <g transform="translate(990, 118)">
+    <rect width="176" height="120" rx="16" fill="#0B1324" stroke="#818CF8" stroke-opacity="0.45" stroke-width="1.5"/>
+    <text x="20" y="34" class="m" font-size="11" fill="#A5B4FC">TARGET HOST</text>
+    <text x="20" y="60" class="h" font-size="16">被控端</text>
+    <text x="20" y="82" class="t" font-size="12" fill="#94A3B8">持久 TLS 证书指纹</text>
+    <text x="20" y="102" class="m" font-size="11" fill="#7DD3FC">● 端口 14435</text>
+  </g>
+
+  <!-- 4 Routing Lanes -->
+  <g transform="translate(274, 82)">
+    <!-- Animated Scanner Indicator on Left Edge -->
+    <rect class="scanner" x="-10" y="4" width="4" height="36" rx="2" fill="#38BDF8" filter="url(#glow2)"/>
+
+    <!-- Lane 1: LAN -->
+    <rect x="0" y="0" width="652" height="44" rx="12" fill="url(#laneActive)" stroke="#10B981" stroke-opacity="0.55"/>
+    <text x="18" y="27" class="m" font-size="12" fill="#34D399">P1</text>
+    <text x="48" y="27" class="h" font-size="13">局域网自动发现直连</text>
+    <text x="200" y="27" class="t" font-size="12" fill="#94A3B8">UDP 14436 零配置发现 · 同步学习 WoL MAC</text>
+    <text x="580" y="27" class="m" font-size="12" fill="#34D399">~1 ms</text>
+
+    <!-- Lane 2: Tailscale / ZeroTier -->
+    <rect x="0" y="56" width="652" height="44" rx="12" fill="#0D1629" stroke="#38BDF8" stroke-opacity="0.42"/>
+    <text x="18" y="83" class="m" font-size="12" fill="#38BDF8">P2</text>
+    <text x="48" y="83" class="h" font-size="13">Tailscale / ZeroTier 外部组网联动</text>
+    <text x="276" y="83" class="t" font-size="12" fill="#94A3B8">自动探测虚拟网卡 &amp; 在线节点 · 一键复制虚拟直连</text>
+    <text x="572" y="83" class="m" font-size="12" fill="#7DD3FC">~18 ms</text>
+
+    <!-- Lane 3: Serverless EasyTier / iroh -->
+    <rect x="0" y="112" width="652" height="44" rx="12" fill="#0D1629" stroke="#A78BFA" stroke-opacity="0.38"/>
+    <text x="18" y="139" class="m" font-size="12" fill="#C4B5FD">P3</text>
+    <text x="48" y="139" class="h" font-size="13">免服跨网 · EasyTier 房间 / iroh P2P</text>
+    <text x="304" y="139" class="t" font-size="12" fill="#94A3B8">固定码重启自动恢复 · 支持「阅后即焚」随机打洞</text>
+    <text x="572" y="139" class="m" font-size="12" fill="#C4B5FD">P2P / Relay</text>
+
+    <!-- Lane 4: Self-hosted QUIC Relay -->
+    <rect x="0" y="168" width="652" height="44" rx="12" fill="#0D1629" stroke="#475569" stroke-opacity="0.5"/>
+    <text x="18" y="195" class="m" font-size="12" fill="#94A3B8">P4</text>
+    <text x="48" y="195" class="h" font-size="13">自建 QUIC 中继服务器</text>
+    <text x="206" y="195" class="t" font-size="12" fill="#94A3B8">Docker 单容器一键部署 · 9 位设备码 &amp; 跨服分享码</text>
+    <text x="572" y="195" class="m" font-size="12" fill="#94A3B8">兜底可达</text>
+  </g>
+
+  <!-- Animated Connector Lines Left -> Lanes -> Right -->
+  <g fill="none" stroke-width="2">
+    <path d="M210 178 C 236 178, 242 104, 274 104" stroke="#10B981" stroke-opacity="0.7" class="dash-fast"/>
+    <path d="M210 178 C 238 178, 244 160, 274 160" stroke="#38BDF8" stroke-opacity="0.55" class="dash-med"/>
+    <path d="M210 178 C 238 178, 244 216, 274 216" stroke="#A78BFA" stroke-opacity="0.45" class="dash-slow"/>
+    <path d="M210 178 C 236 178, 242 272, 274 272" stroke="#64748B" stroke-opacity="0.35"/>
+
+    <path d="M926 104 C 958 104, 964 178, 990 178" stroke="#10B981" stroke-opacity="0.7" class="dash-fast"/>
+    <path d="M926 160 C 956 160, 962 178, 990 178" stroke="#38BDF8" stroke-opacity="0.55" class="dash-med"/>
+    <path d="M926 216 C 956 216, 962 178, 990 178" stroke="#A78BFA" stroke-opacity="0.45" class="dash-slow"/>
+    <path d="M926 272 C 958 272, 964 178, 990 178" stroke="#64748B" stroke-opacity="0.35"/>
+  </g>
+
+  <!-- Flying data pulses -->
+  <circle r="4" fill="#34D399" filter="url(#glow2)">
+    <animateMotion dur="1.7s" repeatCount="indefinite" path="M210 178 C 236 178, 242 104, 274 104 L 926 104 C 958 104, 964 178, 990 178"/>
+  </circle>
+  <circle r="3.5" fill="#38BDF8" filter="url(#glow2)">
+    <animateMotion dur="2.5s" begin="0.6s" repeatCount="indefinite" path="M210 178 C 238 178, 244 160, 274 160 L 926 160 C 956 160, 962 178, 990 178"/>
+  </circle>
+  <circle r="3.5" fill="#C4B5FD" filter="url(#glow2)">
+    <animateMotion dur="3.1s" begin="1.2s" repeatCount="indefinite" path="M210 178 C 238 178, 244 216, 274 216 L 926 216 C 956 216, 962 178, 990 178"/>
+  </circle>
+</svg>

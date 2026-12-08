@@ -6,33 +6,70 @@ use miryn_proto::{AsyncTransport, MeshKind, MeshPeer, MeshProvider};
 use serde::Deserialize;
 use tokio::{net::TcpStream, time::timeout};
 
-use crate::{ip_address, local_http, DAEMON_TIMEOUT};
+use crate::{cli_status, find_cli, ip_address, local_http, DAEMON_TIMEOUT};
 
 const API_URL: &str = "http://127.0.0.1:9993";
 
 pub struct ZeroTierProvider {
-    token_path: PathBuf,
+    token_paths: Vec<PathBuf>,
 }
 
 impl Default for ZeroTierProvider {
     fn default() -> Self {
-        Self::new(if cfg!(windows) {
-            r"C:\ProgramData\ZeroTier\One\authtoken.secret"
-        } else {
-            "/var/lib/zerotier-one/authtoken.secret"
-        })
+        #[cfg(windows)]
+        {
+            let mut token_paths = Vec::new();
+            if let Some(root) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+                token_paths.push(root.join("ZeroTier/authtoken.secret"));
+                token_paths.push(root.join("ZeroTier/One/authtoken.secret"));
+            }
+            token_paths.push(PathBuf::from(
+                r"C:\ProgramData\ZeroTier\One\authtoken.secret",
+            ));
+            Self { token_paths }
+        }
+        #[cfg(not(windows))]
+        Self::new("/var/lib/zerotier-one/authtoken.secret")
     }
 }
 
 impl ZeroTierProvider {
     pub fn new(token_path: impl Into<PathBuf>) -> Self {
         Self {
-            token_path: token_path.into(),
+            token_paths: vec![token_path.into()],
         }
     }
 
     async fn networks(&self) -> Result<Vec<Network>> {
-        self.request("network").await
+        match self.request("network").await {
+            Ok(networks) => Ok(networks),
+            Err(error) => match Self::cli_path() {
+                Some(cli) => Ok(serde_json::from_str(
+                    &cli_status(cli, &["-j", "listnetworks"]).await?,
+                )?),
+                None => Err(error),
+            },
+        }
+    }
+
+    pub fn cli_path() -> Option<PathBuf> {
+        find_cli("zerotier-cli", "ZeroTier/One")
+    }
+
+    pub async fn joined_addresses(&self) -> Result<Vec<(IpAddr, u8)>> {
+        Ok(self
+            .networks()
+            .await?
+            .iter()
+            .filter(|network| network.joined())
+            .flat_map(|network| network.assigned_addresses.iter().flatten())
+            .filter_map(|cidr| {
+                let (ip, prefix) = cidr.split_once('/')?;
+                let ip: IpAddr = ip.parse().ok()?;
+                let prefix: u8 = prefix.parse().ok()?;
+                (prefix <= if ip.is_ipv4() { 32 } else { 128 }).then_some((ip, prefix))
+            })
+            .collect())
     }
 
     pub async fn online_peer_count(&self) -> Result<usize> {
@@ -53,24 +90,32 @@ impl ZeroTierProvider {
     }
 
     async fn request<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
-        let token = tokio::fs::read_to_string(&self.token_path)
-            .await
-            .context("could not read the ZeroTier local API token")?;
-        ensure!(
-            !token.trim().is_empty(),
-            "ZeroTier local API token is empty"
-        );
-        let mut header = reqwest::header::HeaderValue::from_str(token.trim())?;
-        header.set_sensitive(true);
-        Ok(local_http()
-            .build()?
-            .get(format!("{API_URL}/{path}"))
-            .header("X-ZT1-Auth", header)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?)
+        let client = local_http().build()?;
+        for path_to_token in &self.token_paths {
+            let Ok(token) = tokio::fs::read_to_string(path_to_token).await else {
+                continue;
+            };
+            let token = token.trim();
+            if token.is_empty() {
+                continue;
+            }
+            let Ok(mut header) = reqwest::header::HeaderValue::from_str(token) else {
+                continue;
+            };
+            header.set_sensitive(true);
+            let reply = client
+                .get(format!("{API_URL}/{path}"))
+                .header("X-ZT1-Auth", header)
+                .send()
+                .await?;
+            if !matches!(
+                reply.status(),
+                reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+            ) {
+                return Ok(reply.error_for_status()?.json().await?);
+            }
+        }
+        anyhow::bail!("ZeroTier local API did not accept an accessible token")
     }
 }
 

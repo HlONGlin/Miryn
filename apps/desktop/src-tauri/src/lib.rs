@@ -1,5 +1,6 @@
 #[cfg(target_os = "android")]
 mod android;
+mod app_meta;
 mod approval;
 mod bridge;
 mod client_lock;
@@ -119,7 +120,12 @@ pub fn run() {
                 instance,
             )?);
             tray::install(app)?;
-            window.show()?;
+            let started_by_autostart = std::env::args()
+                .skip(1)
+                .any(|arg| arg == "--autostart");
+            if !started_by_autostart {
+                window.show()?;
+            }
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let app_state = handle.state::<state::AppState>();
@@ -167,8 +173,15 @@ pub fn run() {
     builder
         .invoke_handler(tauri::generate_handler![
             commands::get_bootstrap_state,
+            app_meta::get_app_version_info,
+            app_meta::get_autostart_status,
+            app_meta::set_autostart_enabled,
+            app_meta::check_app_update,
+            app_meta::open_external_url,
             #[cfg(target_os = "android")]
             android::android_control_status,
+            #[cfg(target_os = "android")]
+            android::android_launch_mesh_app,
             #[cfg(target_os = "android")]
             android::android_capture_permission,
             #[cfg(target_os = "android")]

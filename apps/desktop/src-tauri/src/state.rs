@@ -1,12 +1,13 @@
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
-    net::{Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
 
+use crate::mesh_wizard::{self, MeshSnapshot};
 #[cfg(not(target_os = "android"))]
 use crate::single_instance::Instance;
 use crate::{
@@ -23,7 +24,10 @@ use miryn_host::{
         PublicEasyTierRoomGuard, PublicRoomSpec, DEFAULT_DESKTOP_QUIC_PORT,
     },
     iroh_bridge::IrohRoomHost,
-    lan_discovery::{discover_lan_peers, local_lan_ipv4s, LanDiscoveredPeer},
+    lan_discovery::{
+        discover_lan_peers, discover_subnet_peers, local_lan_ipv4s, probe_discovery_ips,
+        usable_discovery_ip, LanDiscoveredPeer,
+    },
     session::Host,
 };
 use miryn_media::{
@@ -155,6 +159,28 @@ impl SavedDeviceRecord {
             .take(6)
             .cloned()
             .collect();
+    }
+
+    fn learn_mesh_targets(&mut self, peers: &[LanDiscoveredPeer]) -> bool {
+        let Some(pin) = &self.fingerprint else {
+            return false;
+        };
+        let mut seen = HashSet::from([self.target_input.clone()]);
+        let targets: Vec<_> = peers
+            .iter()
+            .filter(|peer| {
+                peer.info.device_id == self.id && pin.eq_ignore_ascii_case(&peer.info.cert_sha256)
+            })
+            .map(|peer| peer.address().to_string())
+            .chain(self.fallback_targets.iter().cloned())
+            .filter(|target| seen.insert(target.clone()))
+            .take(6)
+            .collect();
+        if targets == self.fallback_targets {
+            return false;
+        }
+        self.fallback_targets = targets;
+        true
     }
 }
 
@@ -312,6 +338,7 @@ pub struct ConnectionConfig {
     pub prefs: Prefs,
     #[serde(default)]
     pub eco_switches: SavedEcoSwitches,
+    pub eco_manual: SavedEcoSwitches,
 }
 
 impl Default for ConnectionConfig {
@@ -330,6 +357,7 @@ impl Default for ConnectionConfig {
             easytier_pool_url: None,
             prefs: Prefs::default(),
             eco_switches: SavedEcoSwitches::default(),
+            eco_manual: SavedEcoSwitches::default(),
         }
     }
 }
@@ -386,11 +414,16 @@ struct EmbeddedHost {
 }
 
 const LAN_PEER_TTL: Duration = Duration::from_secs(25);
+#[cfg(target_os = "android")]
+const ZEROTIER_UNICAST_INTERVAL: Duration = Duration::from_secs(45);
 
 struct CachedLanPeer {
     peer: LanDiscoveredPeer,
     seen_at: Instant,
 }
+
+type MeshDiscovery = (MeshKind, LanDiscoveredPeer);
+type MeshCache = HashMap<(String, MeshKind, SocketAddr), CachedLanPeer>;
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -561,6 +594,11 @@ pub struct AppState {
     host: Mutex<Option<EmbeddedHost>>,
     wireguard: Mutex<Option<WireGuardUdp>>,
     lan_peers: Arc<Mutex<HashMap<String, CachedLanPeer>>>,
+    mesh_peers: Mutex<MeshCache>,
+    mesh_health: Mutex<MeshSnapshot>,
+    #[cfg(target_os = "android")]
+    last_zerotier_fallback:
+        Mutex<Option<(Vec<miryn_host::lan_discovery::DiscoverySubnet>, Instant)>>,
     public_room: Mutex<Option<ActiveServerlessRoom>>,
     data_dir: PathBuf,
     pub(crate) http: reqwest::Client,
@@ -674,6 +712,10 @@ impl AppState {
             host: Mutex::new(None),
             wireguard: Mutex::new(None),
             lan_peers: Arc::default(),
+            mesh_peers: Mutex::default(),
+            mesh_health: Mutex::default(),
+            #[cfg(target_os = "android")]
+            last_zerotier_fallback: Mutex::default(),
             public_room: Mutex::new(None),
             data_dir: data_dir.into(),
             local_device,
@@ -1481,6 +1523,71 @@ impl AppState {
             .count()
     }
 
+    pub(crate) async fn mesh_peers(&self, id: &str) -> Vec<MeshDiscovery> {
+        let enabled = self.config().await.eco_switches;
+        let mut peers: Vec<_> = self
+            .mesh_peers
+            .lock()
+            .await
+            .iter()
+            .filter(|((device, kind, _), entry)| {
+                device == id && enabled.enabled(*kind) && entry.seen_at.elapsed() < LAN_PEER_TTL
+            })
+            .map(|((_, kind, _), entry)| (*kind, entry.peer.clone()))
+            .collect();
+        peers.sort_by_key(|(_, peer)| (peer.rtt_ms, peer.address()));
+        peers
+    }
+
+    pub(crate) async fn discovered_mesh_counts(&self) -> HashMap<MeshKind, usize> {
+        let peers = self.mesh_peers.lock().await;
+        let mut counts = HashMap::new();
+        let mut seen = HashSet::new();
+        for ((id, kind, _), entry) in peers.iter() {
+            if entry.seen_at.elapsed() < LAN_PEER_TTL && seen.insert((id, *kind)) {
+                *counts.entry(*kind).or_default() += 1;
+            }
+        }
+        counts
+    }
+
+    pub(crate) async fn mesh_snapshot(&self) -> MeshSnapshot {
+        let snapshot = self.mesh_health.lock().await.clone();
+        if snapshot.is_empty() {
+            return mesh_wizard::snapshot(self).await;
+        }
+        snapshot
+    }
+
+    pub(crate) async fn mesh_kind_for_ip(&self, ip: IpAddr) -> Option<MeshKind> {
+        let enabled = self.config().await.eco_switches;
+        system_mesh_kind(&self.mesh_snapshot().await, enabled, ip)
+    }
+
+    async fn auto_enable_mesh(&self, health: &MeshSnapshot) -> SavedEcoSwitches {
+        let mut config = self.config.lock().await;
+        let mut next = config.clone();
+        let mut changed = false;
+        for kind in [MeshKind::Tailscale, MeshKind::ZeroTier] {
+            if !next.eco_manual.enabled(kind)
+                && !next.eco_switches.enabled(kind)
+                && health.get(&kind).is_some_and(|entry| entry.ready())
+            {
+                next.eco_switches
+                    .set(kind, true)
+                    .expect("a supported provider");
+                changed = true;
+            }
+        }
+        if changed {
+            if let Err(error) = self.save_config(&next) {
+                tracing::warn!(%error, "could not persist automatically enabled mesh providers");
+            }
+            *config = next;
+        }
+        config.eco_switches
+    }
+
     pub async fn set_host_enabled(&self, enabled: bool) -> Result<()> {
         let mut current = self.config.lock().await;
         let mut next = current.clone();
@@ -1869,6 +1976,7 @@ impl AppState {
             .fingerprint
             .or_else(|| connection.host_certificate_sha256());
         let lan_peer = self.lan_peer(&record.id).await;
+        let mesh_peers = self.mesh_peers(&record.id).await;
         record.last_connected_at = chrono::Utc::now().timestamp();
         record.has_desktop |= desktop;
         record.has_ssh |= !desktop;
@@ -1890,6 +1998,12 @@ impl AppState {
         if let Some(peer) = lan_peer.as_ref() {
             record.learn_lan_mac(peer);
         }
+        record.learn_mesh_targets(
+            &mesh_peers
+                .into_iter()
+                .map(|(_, peer)| peer)
+                .collect::<Vec<_>>(),
+        );
         next.insert(0, record);
         if let Err(error) = self.save_devices(&next) {
             tracing::warn!(%error, "could not persist saved devices");
@@ -1928,7 +2042,20 @@ impl AppState {
         } else {
             let device = device.context("设备不存在")?;
             let target = if device.source == "mesh" {
-                device.code.clone()
+                device
+                    .lan_ips
+                    .first()
+                    .and_then(|value| value.parse().ok())
+                    .map_or_else(
+                        || device.code.clone(),
+                        |ip| {
+                            SocketAddr::new(
+                                ip,
+                                device.quic_port.unwrap_or(DEFAULT_DESKTOP_QUIC_PORT),
+                            )
+                            .to_string()
+                        },
+                    )
             } else {
                 id.into()
             };
@@ -1982,10 +2109,7 @@ impl AppState {
         Ok((name.clone(), mac.clone(), target))
     }
 
-    async fn learn_saved_mac_addresses(&self, lan: &[LanDiscoveredPeer]) {
-        if !lan.iter().any(|peer| peer.mac_address.is_some()) {
-            return;
-        }
+    async fn learn_saved_routes(&self, lan: &[LanDiscoveredPeer], mesh: &[LanDiscoveredPeer]) {
         let mut current = self.saved_devices.lock().await;
         let mut next = current.clone();
         let mut changed = false;
@@ -1993,12 +2117,13 @@ impl AppState {
             if let Some(peer) = lan.iter().find(|peer| peer.info.device_id == record.id) {
                 changed |= record.learn_lan_mac(peer);
             }
+            changed |= record.learn_mesh_targets(mesh);
         }
         if changed {
             match self.save_devices(&next) {
                 Ok(()) => *current = next,
                 Err(error) => {
-                    tracing::warn!(%error, "could not persist learned Wake-on-LAN addresses")
+                    tracing::warn!(%error, "could not persist learned device routes")
                 }
             }
         }
@@ -2037,6 +2162,7 @@ impl AppState {
         let mut config = self.config.lock().await;
         let mut next = config.clone();
         next.eco_switches.set(kind, enabled)?;
+        next.eco_manual.set(kind, true)?;
         if kind == MeshKind::WireGuard {
             let port = self.host_port().await;
             let mut tunnel = self.wireguard.lock().await;
@@ -2190,7 +2316,10 @@ impl AppState {
         let _refresh = self.refresh.lock().await;
         let config = self.config().await;
         let discover = async {
-            let manager = self.mesh_manager.lock().await.clone();
+            let mut manager = self.mesh_manager.lock().await.clone();
+            for kind in [MeshKind::Tailscale, MeshKind::ZeroTier, MeshKind::NetBird] {
+                manager.set_provider_enabled(kind, false);
+            }
             let providers = manager.enabled_providers();
             let easytier = async {
                 if let Some(provider) = providers
@@ -2231,19 +2360,34 @@ impl AppState {
             *self.mesh_status.lock().await = status;
             peers
         };
-        let (peers, (records, node), discovered_lan) =
-            tokio::join!(discover, self.server_data(&config), async {
+        let (peers, (records, node), discovered_lan, (health, discovered_mesh)) = tokio::join!(
+            discover,
+            self.server_data(&config),
+            async {
                 tokio::time::timeout(
                     Duration::from_secs(2),
                     discover_lan_peers(&self.local_device_id, Duration::from_millis(500)),
                 )
                 .await
                 .unwrap_or_default()
-            },);
+            },
+            self.refresh_system_mesh()
+        );
+        let enabled = self.config().await.eco_switches;
+        let mesh = self
+            .update_mesh_cache(&health, enabled, discovered_mesh)
+            .await;
+        *self.mesh_health.lock().await = health.clone();
         let lan = {
             let mut cache = self.lan_peers.lock().await;
-            cache.retain(|_, entry| entry.seen_at.elapsed() < LAN_PEER_TTL);
+            cache.retain(|_, entry| {
+                entry.seen_at.elapsed() < LAN_PEER_TTL
+                    && !is_system_mesh_ip(&health, entry.peer.peer_ip)
+            });
             for peer in discovered_lan {
+                if is_system_mesh_ip(&health, peer.peer_ip) {
+                    continue;
+                }
                 cache.insert(
                     peer.info.device_id.clone(),
                     CachedLanPeer {
@@ -2257,8 +2401,12 @@ impl AppState {
                 .map(|entry| entry.peer.clone())
                 .collect::<Vec<_>>()
         };
-        self.learn_saved_mac_addresses(&lan).await;
-        let endpoints = crate::bridge::mesh_endpoints(&peers);
+        let mesh_announcements = mesh
+            .iter()
+            .map(|(_, peer)| peer.clone())
+            .collect::<Vec<_>>();
+        self.learn_saved_routes(&lan, &mesh_announcements).await;
+        let endpoints = mesh_endpoints(&peers, &health, enabled);
         if let Some(host) = self.host.lock().await.as_ref() {
             host.host.set_mesh_endpoints(endpoints).await;
         }
@@ -2269,6 +2417,7 @@ impl AppState {
             .flat_map(|record| record.mesh_ips.iter().chain(&record.lan_ips))
             .map(|ip| ip.split('/').next().unwrap_or(ip).to_owned())
             .chain(lan.iter().map(|peer| peer.peer_ip.to_string()))
+            .chain(mesh.iter().map(|(_, peer)| peer.peer_ip.to_string()))
             .collect();
         let mut local = self.local_device.clone();
         local.quic_port = self.host_port().await;
@@ -2280,36 +2429,20 @@ impl AppState {
                 !known_ips.contains(peer.virtual_ip.split('/').next().unwrap_or_default())
             })
             .map(mesh_device);
-        for device in records.into_iter().map(server_device) {
+        for peer in lan {
+            let device = discovered_device(peer, None);
             if ids.insert(device.id.clone()) {
                 devices.push(device);
             }
         }
-        for peer in lan {
-            if let Some(known) = devices
-                .iter_mut()
-                .find(|device| device.id == peer.info.device_id)
-            {
-                known.mac_address = peer.mac_address.or(known.mac_address.take());
-                let ip = peer.peer_ip.to_string();
-                if !known.lan_ips.contains(&ip) {
-                    known.lan_ips.push(ip);
-                }
-                if known.status == "offline" {
-                    known.status = "online";
-                    known.route = "局域网自动发现".into();
-                    known.route_kind = "p2p";
-                    known.latency = format!("{}ms", peer.rtt_ms);
-                    known.has_desktop = peer.info.has_desktop;
-                    known.has_ssh = peer.info.has_ssh;
-                }
-            } else {
-                let mut device = direct_device(peer.info, "局域网自动发现", "lan");
-                device.latency = format!("{}ms", peer.rtt_ms);
-                device.lan_ips = vec![peer.peer_ip.to_string()];
-                device.quic_port = Some(peer.quic_port);
-                device.mac_address = peer.mac_address;
-                ids.insert(device.id.clone());
+        for (kind, peer) in mesh {
+            let device = discovered_device(peer, Some(kind));
+            if ids.insert(device.id.clone()) {
+                devices.push(device);
+            }
+        }
+        for device in records.into_iter().map(server_device) {
+            if ids.insert(device.id.clone()) {
                 devices.push(device);
             }
         }
@@ -2319,14 +2452,155 @@ impl AppState {
     }
 
     pub async fn caller_meshes(&self) -> MeshEndpoints {
-        let peers = self
-            .mesh_manager
-            .lock()
-            .await
-            .discover_all_peers()
-            .await
-            .unwrap_or_default();
-        crate::bridge::mesh_endpoints(&peers)
+        let mut manager = self.mesh_manager.lock().await.clone();
+        for kind in [MeshKind::Tailscale, MeshKind::ZeroTier, MeshKind::NetBird] {
+            manager.set_provider_enabled(kind, false);
+        }
+        let peers = manager.discover_all_peers().await.unwrap_or_default();
+        mesh_endpoints(
+            &peers,
+            &self.mesh_snapshot().await,
+            self.config().await.eco_switches,
+        )
+    }
+
+    async fn refresh_system_mesh(&self) -> (MeshSnapshot, Vec<MeshDiscovery>) {
+        let health = mesh_wizard::snapshot(self).await;
+        let enabled = self.auto_enable_mesh(&health).await;
+        let saved = self.saved_devices().await;
+        let mut targets = HashMap::<IpAddr, MeshKind>::new();
+        let mut local = HashSet::new();
+        for (&kind, state) in &health {
+            local.extend(state.addresses());
+            if enabled.enabled(kind) && state.ready() {
+                targets.extend(
+                    state
+                        .online_peers
+                        .iter()
+                        .filter_map(|peer| peer.virtual_ip.parse().ok().map(|ip| (ip, kind))),
+                );
+            }
+        }
+        for target in saved.iter().flat_map(|record| {
+            std::iter::once(&record.target_input).chain(&record.fallback_targets)
+        }) {
+            if let Some(ip) = saved_socket_ip(target) {
+                if let Some(kind) = system_mesh_kind(&health, enabled, ip) {
+                    targets.entry(ip).or_insert(kind);
+                }
+            }
+        }
+        // Recheck previously observed addresses between broadcast scans, including
+        // devices the user has not saved yet.
+        for (_, kind, address) in self.mesh_peers.lock().await.keys() {
+            if enabled.enabled(*kind)
+                && system_mesh_kind(&health, enabled, address.ip()) == Some(*kind)
+            {
+                targets.entry(address.ip()).or_insert(*kind);
+            }
+        }
+        targets.retain(|ip, _| !local.contains(ip));
+        let subnets: Vec<_> = health
+            .get(&MeshKind::ZeroTier)
+            .into_iter()
+            .filter(|state| enabled.enabled(MeshKind::ZeroTier) && state.ready())
+            .flat_map(|state| state.discovery_subnets())
+            .collect();
+        let wait = Duration::from_millis(500);
+        let (broadcast, unicast) = tokio::join!(
+            discover_subnet_peers(&self.local_device_id, wait, &subnets),
+            probe_discovery_ips(&self.local_device_id, wait, targets.keys().copied()),
+        );
+        #[cfg(target_os = "android")]
+        let broadcast = if broadcast.is_empty() {
+            self.probe_zerotier_subnets(&subnets, wait).await
+        } else {
+            broadcast
+        };
+        let peers = broadcast
+            .into_iter()
+            .map(|peer| (MeshKind::ZeroTier, peer))
+            .chain(
+                unicast
+                    .into_iter()
+                    .filter_map(|peer| Some((*targets.get(&peer.peer_ip)?, peer))),
+            )
+            .collect();
+        (health, peers)
+    }
+
+    #[cfg(target_os = "android")]
+    async fn probe_zerotier_subnets(
+        &self,
+        subnets: &[miryn_host::lan_discovery::DiscoverySubnet],
+        wait: Duration,
+    ) -> Vec<LanDiscoveredPeer> {
+        if subnets.is_empty() {
+            *self.last_zerotier_fallback.lock().await = None;
+            return Vec::new();
+        }
+        let mut last = self.last_zerotier_fallback.lock().await;
+        if last.as_ref().is_some_and(|(previous, scanned)| {
+            previous == subnets && scanned.elapsed() < ZEROTIER_UNICAST_INTERVAL
+        }) {
+            return Vec::new();
+        }
+        *last = Some((subnets.to_vec(), Instant::now()));
+        drop(last);
+        // Android VPN TUN routes can deliver a directed broadcast to the local
+        // stack only. Keep this fallback inside joined /24-or-smaller networks.
+        probe_discovery_ips(
+            &self.local_device_id,
+            wait,
+            subnets
+                .iter()
+                .copied()
+                .flat_map(|subnet| subnet.small_subnet_hosts())
+                .take(506),
+        )
+        .await
+    }
+
+    async fn update_mesh_cache(
+        &self,
+        health: &MeshSnapshot,
+        enabled: SavedEcoSwitches,
+        peers: Vec<MeshDiscovery>,
+    ) -> Vec<MeshDiscovery> {
+        let mut cache = self.mesh_peers.lock().await;
+        cache.retain(|(_, kind, _), entry| {
+            entry.seen_at.elapsed() < LAN_PEER_TTL
+                && enabled.enabled(*kind)
+                && health.get(kind).is_some_and(|state| state.ready())
+        });
+        let mut current = HashMap::<_, LanDiscoveredPeer>::new();
+        for (kind, peer) in peers {
+            if !enabled.enabled(kind) {
+                continue;
+            }
+            let key = (peer.info.device_id.clone(), kind, peer.address());
+            if current
+                .get(&key)
+                .is_none_or(|other| peer.rtt_ms < other.rtt_ms)
+            {
+                current.insert(key, peer);
+            }
+        }
+        cache.extend(current.into_iter().map(|(key, peer)| {
+            (
+                key,
+                CachedLanPeer {
+                    peer,
+                    seen_at: Instant::now(),
+                },
+            )
+        }));
+        let mut peers: Vec<_> = cache
+            .iter()
+            .map(|((_, kind, _), entry)| (*kind, entry.peer.clone()))
+            .collect();
+        peers.sort_by_key(|(_, peer)| (peer.rtt_ms, peer.address()));
+        peers
     }
 
     async fn fetch_node(&self, base: &str, token: &str) -> reqwest::Result<NodeInfo> {
@@ -2666,6 +2940,123 @@ fn platform_spec(platform: PlatformKind) -> &'static str {
         PlatformKind::LinuxX11 => "XShm",
         PlatformKind::LinuxHeadless => "无桌面终端",
     }
+}
+
+fn saved_socket_ip(target: &str) -> Option<IpAddr> {
+    target
+        .parse::<IpAddr>()
+        .ok()
+        .or_else(|| {
+            target
+                .parse::<SocketAddr>()
+                .ok()
+                .map(|address| address.ip())
+        })
+        .filter(|ip| usable_discovery_ip(*ip))
+}
+
+fn system_mesh_kind(
+    health: &MeshSnapshot,
+    enabled: SavedEcoSwitches,
+    ip: IpAddr,
+) -> Option<MeshKind> {
+    if !usable_discovery_ip(ip) {
+        return None;
+    }
+    for kind in [
+        MeshKind::Tailscale,
+        MeshKind::ZeroTier,
+        MeshKind::NetBird,
+        MeshKind::WireGuard,
+    ] {
+        if !enabled.enabled(kind) {
+            continue;
+        }
+        let Some(state) = health.get(&kind).filter(|state| state.ready()) else {
+            continue;
+        };
+        if state
+            .online_peers
+            .iter()
+            .any(|p| p.virtual_ip.parse::<IpAddr>() == Ok(ip))
+        {
+            return Some(kind);
+        }
+        match (kind, ip) {
+            (MeshKind::ZeroTier, IpAddr::V4(ip))
+                if state.discovery_subnets().any(|subnet| subnet.contains(ip)) =>
+            {
+                return Some(kind)
+            }
+            (MeshKind::Tailscale, IpAddr::V6(ip))
+                if ip.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0] =>
+            {
+                return Some(kind)
+            }
+            _ => {}
+        }
+    }
+    let active_cgnat = |kind| health.get(&kind).is_some_and(|state| state.ready());
+    let IpAddr::V4(ip) = ip else { return None };
+    if matches!(ip.octets(), [100, 64..=127, ..]) {
+        for (candidate, alternative) in [
+            (MeshKind::Tailscale, MeshKind::NetBird),
+            (MeshKind::NetBird, MeshKind::Tailscale),
+        ] {
+            if enabled.enabled(candidate) && active_cgnat(candidate) && !active_cgnat(alternative) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn is_system_mesh_ip(health: &MeshSnapshot, ip: IpAddr) -> bool {
+    let all = SavedEcoSwitches {
+        tailscale: true,
+        zerotier: true,
+        netbird: true,
+        wireguard: true,
+    };
+    system_mesh_kind(health, all, ip).is_some()
+}
+
+fn mesh_endpoints(
+    peers: &[MeshPeer],
+    health: &MeshSnapshot,
+    enabled: SavedEcoSwitches,
+) -> MeshEndpoints {
+    let mut endpoints = crate::bridge::mesh_endpoints(peers);
+    for (kind, name) in [
+        (MeshKind::Tailscale, "tailscale"),
+        (MeshKind::ZeroTier, "zerotier"),
+        (MeshKind::NetBird, "netbird"),
+    ] {
+        if let Some(state) = health
+            .get(&kind)
+            .filter(|state| enabled.enabled(kind) && state.ready())
+        {
+            let entries = endpoints.entry(name.into()).or_default();
+            entries.extend(state.addresses().map(|ip| ip.to_string()));
+            entries.sort();
+            entries.dedup();
+            entries.truncate(16);
+        }
+    }
+    endpoints
+}
+
+fn discovered_device(peer: LanDiscoveredPeer, kind: Option<MeshKind>) -> UiDevice {
+    let (route, source) = kind.map_or_else(
+        || ("局域网自动发现".to_owned(), "lan"),
+        |kind| (format!("{} 虚拟网", kind.display_name()), "mesh"),
+    );
+    let mut device = direct_device(peer.info, &route, source);
+    device.latency = format!("{}ms", peer.rtt_ms);
+    device.lan_ips = vec![peer.peer_ip.to_string()];
+    device.quic_port = Some(peer.quic_port);
+    device.mac_address = peer.mac_address;
+    device
 }
 
 fn mesh_device(peer: MeshPeer) -> UiDevice {

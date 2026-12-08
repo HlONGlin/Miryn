@@ -1,0 +1,136 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 340" width="1200" height="340" role="img" aria-label="Miryn Android 与 PC 双向互控动态展示">
+  <defs>
+    <linearGradient id="bg3" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#070C16"/>
+      <stop offset="100%" stop-color="#0E1729"/>
+    </linearGradient>
+    <linearGradient id="screenGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#111C33"/>
+      <stop offset="100%" stop-color="#091120"/>
+    </linearGradient>
+    <filter id="glow3" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="3.5" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <style>
+      .h { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif; font-weight: 700; fill: #F8FAFC; }
+      .t { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif; font-weight: 500; fill: #CBD5E1; }
+      .m { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-weight: 600; }
+      @keyframes keyPulse1 { 0%, 28%, 100% { fill: #1E293B; stroke: #334155; } 8%, 22% { fill: #0EA5E9; stroke: #7DD3FC; } }
+      @keyframes keyPulse2 { 0%, 30%, 60%, 100% { fill: #1E293B; stroke: #334155; } 38%, 52% { fill: #6366F1; stroke: #A5B4FC; } }
+      @keyframes orbFloat { 0%, 100% { transform: translateY(0px); } 50% { transform: translateY(-10px); } }
+      @keyframes pinchRipple { 0% { r: 8; opacity: 0.9; } 100% { r: 34; opacity: 0; } }
+      @keyframes flowBi { to { stroke-dashoffset: -40; } }
+      .k1 { animation: keyPulse1 5s ease-in-out infinite; }
+      .k2 { animation: keyPulse2 5s ease-in-out infinite; }
+      .orb { animation: orbFloat 3.6s ease-in-out infinite; }
+      .ripple { animation: pinchRipple 2.4s ease-out infinite; }
+      .ripple2 { animation: pinchRipple 2.4s ease-out infinite 1.2s; }
+      .bi-dash { stroke-dasharray: 7 7; animation: flowBi 2s linear infinite; }
+    </style>
+  </defs>
+
+  <rect width="1200" height="340" rx="20" fill="url(#bg3)" stroke="#1E293B" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="34" y="38" class="h" font-size="16">原生拇指流 · Android ↔ PC 真正双向互控</text>
+  <text x="34" y="58" class="t" font-size="12" fill="#94A3B8">手机横屏沉浸全屏控电脑，电脑也能直接反控 Android 手机屏幕（MediaProjection 录屏 + 无障碍触控）</text>
+
+  <!-- Left: Android Landscape Immersive Remote Control Mockup -->
+  <g transform="translate(34, 82)">
+    <!-- Phone Frame -->
+    <rect width="454" height="226" rx="26" fill="#0B1220" stroke="#38BDF8" stroke-opacity="0.45" stroke-width="2"/>
+    <rect x="14" y="14" width="426" height="198" rx="16" fill="url(#screenGrad)" stroke="#1E293B"/>
+
+    <!-- Collapsible Status Pill -->
+    <rect x="26" y="24" width="212" height="24" rx="12" fill="#09101D" fill-opacity="0.9" stroke="#38BDF8" stroke-opacity="0.4"/>
+    <circle cx="38" cy="36" r="3.5" fill="#10B981"/>
+    <text x="48" y="40" class="m" font-size="10" fill="#E2E8F0">书房电脑 · 120 FPS · 触控板</text>
+
+    <!-- Simulated Remote IDE / Code on Phone -->
+    <rect x="34" y="60" width="250" height="10" rx="4" fill="#1E293B"/>
+    <rect x="34" y="78" width="180" height="8" rx="4" fill="#38BDF8" fill-opacity="0.35"/>
+    <rect x="52" y="94" width="210" height="8" rx="4" fill="#818CF8" fill-opacity="0.3"/>
+    <rect x="52" y="110" width="160" height="8" rx="4" fill="#34D399" fill-opacity="0.3"/>
+
+    <!-- Pinch-to-Zoom Animated Ripple -->
+    <circle cx="290" cy="106" r="8" fill="none" stroke="#38BDF8" stroke-width="1.8" class="ripple"/>
+    <circle cx="290" cy="106" r="8" fill="none" stroke="#818CF8" stroke-width="1.5" class="ripple2"/>
+    <rect x="242" y="122" width="102" height="22" rx="11" fill="#0F172A" stroke="#38BDF8" stroke-opacity="0.5"/>
+    <text x="293" y="137" text-anchor="middle" class="m" font-size="10" fill="#7DD3FC">缩放 0.5×–4×</text>
+
+    <!-- Edge-docking Floating Orb -->
+    <g class="orb">
+      <circle cx="418" cy="104" r="18" fill="#0EA5E9" fill-opacity="0.22" stroke="#38BDF8" stroke-width="1.8" filter="url(#glow3)"/>
+      <line x1="411" y1="99" x2="425" y2="99" stroke="#F8FAFC" stroke-width="1.6" stroke-linecap="round"/>
+      <line x1="411" y1="104" x2="425" y2="104" stroke="#F8FAFC" stroke-width="1.6" stroke-linecap="round"/>
+      <line x1="411" y1="109" x2="425" y2="109" stroke="#F8FAFC" stroke-width="1.6" stroke-linecap="round"/>
+    </g>
+
+    <!-- Sticky PC Shortcut Bar -->
+    <g transform="translate(26, 168)">
+      <rect width="402" height="32" rx="10" fill="#09101D" stroke="#1E293B"/>
+      <rect class="k1" x="8" y="5" width="44" height="22" rx="6"/>
+      <text x="30" y="20" text-anchor="middle" class="m" font-size="10" fill="#F8FAFC">Ctrl</text>
+      <rect class="k2" x="58" y="5" width="42" height="22" rx="6"/>
+      <text x="79" y="20" text-anchor="middle" class="m" font-size="10" fill="#F8FAFC">Alt</text>
+      <rect x="106" y="5" width="48" height="22" rx="6" fill="#1E293B"/>
+      <text x="130" y="20" text-anchor="middle" class="m" font-size="10" fill="#CBD5E1">Shift</text>
+      <rect x="160" y="5" width="42" height="22" rx="6" fill="#1E293B"/>
+      <text x="181" y="20" text-anchor="middle" class="m" font-size="10" fill="#CBD5E1">Win</text>
+      <rect x="208" y="5" width="42" height="22" rx="6" fill="#1E293B"/>
+      <text x="229" y="20" text-anchor="middle" class="m" font-size="10" fill="#CBD5E1">Esc</text>
+      <rect x="256" y="5" width="42" height="22" rx="6" fill="#1E293B"/>
+      <text x="277" y="20" text-anchor="middle" class="m" font-size="10" fill="#CBD5E1">Tab</text>
+      <text x="352" y="20" text-anchor="middle" class="t" font-size="10" fill="#7DD3FC">粘滞组合键</text>
+    </g>
+  </g>
+
+  <!-- Center Bidirectional Energy Bridge -->
+  <g transform="translate(502, 134)">
+    <!-- Top Arrow: Android -> PC -->
+    <path d="M0 30 H 196" fill="none" stroke="#38BDF8" stroke-width="2.4" class="bi-dash"/>
+    <circle r="4" fill="#38BDF8" filter="url(#glow3)">
+      <animateMotion dur="1.8s" repeatCount="indefinite" path="M0 30 H 196"/>
+    </circle>
+    <rect x="34" y="4" width="128" height="22" rx="11" fill="#0F172A" stroke="#38BDF8" stroke-opacity="0.45"/>
+    <text x="98" y="19" text-anchor="middle" class="m" font-size="10" fill="#7DD3FC">Android → PC 远控</text>
+
+    <!-- Bottom Arrow: PC -> Android -->
+    <path d="M196 86 H 0" fill="none" stroke="#34D399" stroke-width="2.4" class="bi-dash"/>
+    <circle r="4" fill="#34D399" filter="url(#glow3)">
+      <animateMotion dur="2.1s" repeatCount="indefinite" path="M196 86 H 0"/>
+    </circle>
+    <rect x="34" y="94" width="128" height="22" rx="11" fill="#0F172A" stroke="#34D399" stroke-opacity="0.45"/>
+    <text x="98" y="109" text-anchor="middle" class="m" font-size="10" fill="#6EE7B7">PC → Android 反控</text>
+  </g>
+
+  <!-- Right: PC Controlling Android + WoL + Quick Transfer -->
+  <g transform="translate(712, 82)">
+    <rect width="454" height="226" rx="18" fill="#0B1220" stroke="#34D399" stroke-opacity="0.42" stroke-width="1.8"/>
+    <rect x="14" y="14" width="426" height="198" rx="12" fill="url(#screenGrad)" stroke="#1E293B"/>
+
+    <!-- Embedded Portrait Phone Mirror inside PC Window -->
+    <rect x="30" y="28" width="106" height="170" rx="16" fill="#070B14" stroke="#34D399" stroke-opacity="0.6" stroke-width="1.6"/>
+    <rect x="42" y="44" width="82" height="28" rx="8" fill="#1E293B"/>
+    <rect x="42" y="80" width="38" height="38" rx="9" fill="#0EA5E9" fill-opacity="0.35"/>
+    <rect x="86" y="80" width="38" height="38" rx="9" fill="#6366F1" fill-opacity="0.35"/>
+    <rect x="42" y="126" width="82" height="18" rx="6" fill="#10B981" fill-opacity="0.28"/>
+    <text x="83" y="176" text-anchor="middle" class="m" font-size="9" fill="#6EE7B7">REDMI K80</text>
+
+    <!-- Feature Callouts on PC side -->
+    <g transform="translate(156, 34)">
+      <rect width="268" height="44" rx="10" fill="#0F172A" stroke="#1E293B"/>
+      <text x="14" y="20" class="h" font-size="12">MediaProjection + 无障碍注入</text>
+      <text x="14" y="36" class="t" font-size="11" fill="#94A3B8">免 Root 实时投屏、滑动点击与系统返回</text>
+
+      <rect y="56" width="268" height="44" rx="10" fill="#0F172A" stroke="#1E293B"/>
+      <text x="14" y="76" class="h" font-size="12">局域网唤醒（WoL）自动学 MAC</text>
+      <text x="14" y="92" class="t" font-size="11" fill="#94A3B8">手机一键远程唤醒休眠电脑，即刻直连</text>
+
+      <rect y="112" width="268" height="44" rx="10" fill="#0F172A" stroke="#1E293B"/>
+      <text x="14" y="132" class="h" font-size="12">双向文件快传 · 自定义目录</text>
+      <text x="14" y="148" class="t" font-size="11" fill="#94A3B8">直存 Downloads/Miryn，支持远端目录浏览</text>
+    </g>
+  </g>
+</svg>

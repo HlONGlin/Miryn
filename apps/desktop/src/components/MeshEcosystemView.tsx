@@ -105,7 +105,7 @@ function MeshOnboardingWizard({ kind, diag, refresh, pending }: {
 }
 
 export function MeshEcosystemView() {
-  const { eco, toggleMesh } = useMirynStore();
+  const { eco, toggleMesh, refresh: refreshDevices, notify } = useMirynStore();
   const [diagnostics, setDiagnostics] = useState<Partial<Record<MeshKind, MeshEcosystemDiag>>>({});
   const [selected, setSelected] = useState<MeshKind>();
   const [pending, setPending] = useState(false);
@@ -116,18 +116,27 @@ export function MeshEcosystemView() {
     setPending(true);
     setFailure('');
     try {
+      await refreshDevices();
       const rows = await bridge.probeMeshEcosystem();
       setDiagnostics(Object.fromEntries(rows.map((row) => [row.kind, row])));
     } catch (error) { setFailure(errorText(error)); }
     finally { setPending(false); }
-  }, []);
+  }, [refreshDevices]);
   useEffect(() => { void refresh(); }, [refresh]);
+  useEffect(() => {
+    if (!isAndroid) return;
+    function resume() {
+      if (!document.hidden) void refresh();
+    }
+    document.addEventListener('visibilitychange', resume);
+    return () => document.removeEventListener('visibilitychange', resume);
+  }, [refresh]);
 
   return <>
     <div className="workbench-heading">
       <p className="setting-desc">两台设备加入同一虚拟网络后，可在「我的设备」发起直连。</p>
       <button type="button" className="btn btn-secondary" disabled={!isNative || pending} onClick={() => void refresh()}>
-        {pending ? '检测中…' : '重新检测'}
+        {pending ? '检测中…' : '一键重新检测'}
       </button>
     </div>
     {failure && <p className="bridge-error wrap-text" role="alert">{failure}</p>}
@@ -135,18 +144,37 @@ export function MeshEcosystemView() {
       {kinds.map((kind) => {
         const diag = diagnostics[kind];
         const info = ecosystem[kind];
-        return <article key={kind} className="panel-card workbench-form">
+        const status = diag?.connected ? 'connected' : diag?.installed ? 'installed' : 'idle';
+        return <article key={kind} className="panel-card workbench-form mesh-ecosystem-card">
           <div className="workbench-heading">
             <h3 className="setting-title">{info.label}{info.detail && <span className="setting-desc"> · {info.detail}</span>}</h3>
             <button type="button" role="switch" className={eco[kind] ? "switch on" : "switch"} aria-label={info.label + ' 联动'} aria-checked={eco[kind]}
-              disabled={!isNative || (!eco[kind] && !diag?.connected && !(kind === 'wireguard' && diag?.installed))}
-              onClick={() => void toggleMesh(kind)} />
+              disabled={!isNative || pending || (!eco[kind] && !diag?.connected && !(kind === 'wireguard' && diag?.installed))}
+              onClick={() => void toggleMesh(kind).then(async () => {
+                try {
+                  const rows = await bridge.probeMeshEcosystem(kind);
+                  setDiagnostics((current) => ({ ...current, [kind]: rows[0] }));
+                } catch (error) { setFailure(errorText(error)); }
+              })} />
           </div>
           <div className="eco-status" role="status">
-            <span className={diag?.connected ? 'dot online' : 'dot offline'} />
-            <span className="setting-desc wrap-text">{diag?.statusText ?? (isNative ? '等待检测' : '桌面端可检测本机状态')}</span>
+            <span className="mesh-health-badge" data-status={status}>{diag ?
+              diag.connected ? '已连接' : diag.installed ? '已安装未连' : '未安装' : '等待检测'}</span>
+            {diag?.connected && <span className="setting-desc">{diag.mirynPeerCount} 台 Miryn 设备</span>}
           </div>
+          {diag?.connected && <div className="mesh-direct-address">
+            <div><span className="setting-desc">本机虚拟直连地址</span>
+              <code className="mono">{diag.directAddress ?? diag.selfIp}</code></div>
+            {diag.directAddress && <button type="button" className="btn btn-secondary"
+              onClick={() => void copyText(diag.directAddress!, '已复制本机虚拟直连地址')}>复制</button>}
+          </div>}
+          {diag && !diag.connected && <p className="setting-desc wrap-text">{diag.statusText}</p>}
           <div className="workbench-actions">
+            {isAndroid && diag?.installed && (kind === 'tailscale' || kind === 'zerotier') &&
+              <button type="button" className="btn btn-primary"
+                onClick={() => void bridge.androidLaunchMeshApp(kind).catch((error) => notify(errorText(error)))}>
+                打开 {info.label}
+              </button>}
             <button type="button" className="btn btn-secondary" aria-expanded={selected === kind}
               onClick={() => setSelected(selected === kind ? undefined : kind)}>
               {diag?.connected ? '查看状态 / 管理' : '开始引导添加'}

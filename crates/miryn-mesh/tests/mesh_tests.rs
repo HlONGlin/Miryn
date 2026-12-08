@@ -5,7 +5,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use miryn_mesh::{
     easytier::{EasyTierConfig, ForwardProtocol, PortForwardRule},
     netbird::parse_peers_json,
-    tailscale::parse_status_json,
+    tailscale::{parse_status, parse_status_json},
     wireguard::parse_wg_conf,
     zerotier::parse_networks_json,
     EasyTierProvider, MeshManager, WireGuardProvider,
@@ -90,6 +90,27 @@ fn tailscale_parses_direct_and_derp_routes() -> Result<()> {
     assert_eq!(peers[1].relay_node.as_deref(), Some("iad"));
     assert!(!peers[1].direct);
     assert!(parse_status_json(r#"{"Peer": null}"#)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn tailscale_filters_offline_peers_and_reads_both_local_address_fields() -> Result<()> {
+    let status = parse_status(
+        r#"{
+      "BackendState":"Running",
+      "TailscaleIPs":["fd7a:115c:a1e0::1"],
+      "Self":{"ID":"self","TailscaleIPs":["100.70.0.1","fd7a:115c:a1e0::1"]},
+      "Peer":{
+        "online":{"Online":true,"TailscaleIPs":["100.70.0.2"]},
+        "offline":{"Online":false,"TailscaleIPs":["100.70.0.3"]}
+      }
+    }"#,
+    )?;
+    assert!(status.running);
+    assert_eq!(status.addresses.len(), 2);
+    assert_eq!(status.addresses[0].to_string(), "100.70.0.1");
+    assert_eq!(status.peers.len(), 1);
+    assert_eq!(status.peers[0].peer_id, "online");
     Ok(())
 }
 

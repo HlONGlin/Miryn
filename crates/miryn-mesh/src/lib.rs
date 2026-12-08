@@ -15,13 +15,40 @@ pub use tailscale::TailscaleProvider;
 pub use wireguard::WireGuardProvider;
 pub use zerotier::ZeroTierProvider;
 
-use std::{net::IpAddr, process::Stdio, time::Duration};
+use std::{net::IpAddr, path::PathBuf, process::Stdio, time::Duration};
 
 use anyhow::{ensure, Context, Result};
 use miryn_proto::{AsyncTransport, MeshPeer};
 use tokio::{net::TcpStream, process::Command, time::timeout};
 
 const DAEMON_TIMEOUT: Duration = Duration::from_secs(3);
+
+pub fn find_cli(name: &str, subdirectory: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let directories = std::env::split_paths(&path).chain(
+        ["ProgramFiles", "ProgramFiles(x86)"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .map(|root| PathBuf::from(root).join(subdirectory)),
+    );
+    let suffixes: &[&str] = if cfg!(windows) {
+        &[".exe", ".bat"]
+    } else {
+        &[""]
+    };
+    directories
+        .filter(|directory| directory.is_absolute())
+        .flat_map(|directory| {
+            suffixes
+                .iter()
+                .map(move |suffix| directory.join(format!("{name}{suffix}")))
+        })
+        .find(|path| path.is_file())
+}
+
+pub async fn cli_status(path: PathBuf, args: &[&str]) -> Result<String> {
+    status_command(Command::new(path).args(args)).await
+}
 
 fn ip_address(value: &str) -> Option<IpAddr> {
     value.split('/').next()?.parse().ok()

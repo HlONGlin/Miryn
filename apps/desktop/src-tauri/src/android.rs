@@ -87,6 +87,59 @@ fn call(name: &str, sig: &str, args: &[JValue<'_, '_>]) -> Result<i32> {
     }
 }
 
+pub(crate) fn android_mesh_snapshot() -> Result<String> {
+    let native = NATIVE.get().context("Android 原生服务尚未就绪")?;
+    let mut env = native.vm.attach_current_thread()?;
+    let class: &JClass<'_> = native.class.as_obj().into();
+    env.with_local_frame(4, |env| {
+        let result = env.call_static_method(class, "meshSnapshot", "()Ljava/lang/String;", &[]);
+        if env.exception_check()? {
+            env.exception_clear()?;
+        }
+        let result = JString::from(result?.l()?);
+        let value = env.get_string(&result)?;
+        Ok(value.into())
+    })
+}
+
+#[tauri::command]
+pub(crate) async fn android_launch_mesh_app(
+    state: State<'_, AppState>,
+    kind: String,
+) -> Result<(), String> {
+    let _transition = state.lock_transition.lock().await;
+    if state.is_locked().await {
+        return Err("应用已锁定".into());
+    }
+    let package = match kind.as_str() {
+        "tailscale" => "com.tailscale.ipn",
+        "zerotier" => "com.zerotier.one",
+        "netbird" => "io.netbird.client",
+        "wireguard" => "com.wireguard.android",
+        _ => return Err("未知组网提供方".into()),
+    };
+    let launch = || -> Result<()> {
+        let native = NATIVE.get().context("Android 原生服务尚未就绪")?;
+        let mut env = native.vm.attach_current_thread()?;
+        let class: &JClass<'_> = native.class.as_obj().into();
+        env.with_local_frame(4, |env| {
+            let package = env.new_string(package)?;
+            let result = env.call_static_method(
+                class,
+                "launchApp",
+                "(Ljava/lang/String;)Z",
+                &[JValue::Object(&package)],
+            );
+            if env.exception_check()? {
+                env.exception_clear()?;
+            }
+            ensure!(result?.z()?, "无法打开组网应用，请确认应用已安装");
+            Ok(())
+        })
+    };
+    launch().map_err(|error| error.to_string())
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ControlStatus {
@@ -173,7 +226,8 @@ pub(crate) async fn read_clipboard() -> Result<Option<String>> {
         let mut env = native.vm.attach_current_thread()?;
         let class: &JClass<'_> = native.class.as_obj().into();
         env.with_local_frame(4, |env| {
-            let result = env.call_static_method(class, "readClipboard", "()Ljava/lang/String;", &[]);
+            let result =
+                env.call_static_method(class, "readClipboard", "()Ljava/lang/String;", &[]);
             if env.exception_check()? {
                 env.exception_clear()?;
             }
@@ -223,7 +277,10 @@ pub(crate) async fn pick_file(limit: jlong) -> Result<Option<StagedDocument>> {
         );
         *pick = Some((request, tx));
     }
-    let result = if matches!(call("pickFile", "(JJ)Z", &[request.into(), limit.into()]), Ok(1)) {
+    let result = if matches!(
+        call("pickFile", "(JJ)Z", &[request.into(), limit.into()]),
+        Ok(1)
+    ) {
         tokio::time::timeout(PICK_TIMEOUT, rx)
             .await
             .context("Android 文件选择或暂存超时")
@@ -242,7 +299,9 @@ pub(crate) async fn pick_upload() -> Result<Option<String>> {
         return Ok(None);
     };
     let path = document.path.clone();
-    *STAGED_UPLOAD.lock().unwrap_or_else(|error| error.into_inner()) = Some(document);
+    *STAGED_UPLOAD
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some(document);
     let expiring = path.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(PICK_TIMEOUT).await;
@@ -252,8 +311,13 @@ pub(crate) async fn pick_upload() -> Result<Option<String>> {
 }
 
 pub(crate) fn take_upload(path: &str) -> Option<StagedDocument> {
-    let mut upload = STAGED_UPLOAD.lock().unwrap_or_else(|error| error.into_inner());
-    if upload.as_ref().is_some_and(|document| document.path == path) {
+    let mut upload = STAGED_UPLOAD
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if upload
+        .as_ref()
+        .is_some_and(|document| document.path == path)
+    {
         return upload.take();
     }
     None
@@ -309,13 +373,16 @@ pub extern "system" fn Java_io_miryn_desktop_MirynNative_nativeFrame(
     }
     // ImageReader retains this plane for the full synchronous JNI call.
     let rgba = unsafe { std::slice::from_raw_parts(address.cast_const(), len) }.to_vec();
-    miryn_host::android::publish_frame(generation, RawFrame {
-        width,
-        height,
-        stride,
-        timestamp_us: timestamp_us as u64,
-        rgba,
-    });
+    miryn_host::android::publish_frame(
+        generation,
+        RawFrame {
+            width,
+            height,
+            stride,
+            timestamp_us: timestamp_us as u64,
+            rgba,
+        },
+    );
 }
 
 #[no_mangle]
@@ -355,18 +422,26 @@ pub extern "system" fn Java_io_miryn_desktop_MirynNative_nativePicked(
     error: JString,
 ) -> jboolean {
     let value = if !error.is_null() {
-        Err(env.get_string(&error).map(Into::into).unwrap_or_else(|_| "无法暂存选中的文件".into()))
+        Err(env
+            .get_string(&error)
+            .map(Into::into)
+            .unwrap_or_else(|_| "无法暂存选中的文件".into()))
     } else if path.is_null() {
         Ok(None)
     } else {
-        let Ok(path) = env.get_string(&path) else { return 0 };
+        let Ok(path) = env.get_string(&path) else {
+            return 0;
+        };
         Ok(Some(StagedDocument { path: path.into() }))
     };
     let mut pick = PICK.lock().unwrap_or_else(|error| error.into_inner());
     if pick.as_ref().is_none_or(|(id, _)| *id != request) {
         return 0;
     }
-    u8::from(pick.take().is_some_and(|(_, sender)| sender.send(value).is_ok()))
+    u8::from(
+        pick.take()
+            .is_some_and(|(_, sender)| sender.send(value).is_ok()),
+    )
 }
 
 #[no_mangle]
@@ -376,7 +451,10 @@ pub extern "system" fn Java_io_miryn_desktop_MirynNative_nativePickActive(
     request: jlong,
 ) -> jboolean {
     let pick = PICK.lock().unwrap_or_else(|error| error.into_inner());
-    u8::from(pick.as_ref().is_some_and(|(id, sender)| *id == request && !sender.is_closed()))
+    u8::from(
+        pick.as_ref()
+            .is_some_and(|(id, sender)| *id == request && !sender.is_closed()),
+    )
 }
 
 #[no_mangle]
