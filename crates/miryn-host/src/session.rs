@@ -986,7 +986,7 @@ async fn serve_desktop(
         mpsc::channel::<(Arc<CaptureTarget>, CodecPreference, DesktopFrame)>(1);
     let (replies, mut response) = mpsc::channel(8);
     #[cfg(target_os = "android")]
-    if !config.mock && crate::android::frame().is_none() {
+    if !config.mock && !crate::android::is_capture_active() {
         finish_desktop_stream(&mut send, Some("请在被控手机上授权 Miryn 录屏后重试".into())).await?;
         return Ok(());
     }

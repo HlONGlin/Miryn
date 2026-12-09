@@ -58,6 +58,13 @@ android {
     buildFeatures {
         buildConfig = true
     }
+    packaging {
+        jniLibs {
+            // Extract bundled native executables (e.g. libeasytier_core.so) to nativeLibraryDir
+            // so Android 10+ W^X SELinux allows executing them.
+            useLegacyPackaging = true
+        }
+    }
 }
 
 kotlin {

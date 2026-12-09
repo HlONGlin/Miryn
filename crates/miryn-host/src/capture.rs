@@ -303,6 +303,9 @@ impl Capture {
                 None
             } else {
                 let Some(frame) = crate::android::frame() else {
+                    if crate::android::is_capture_active() {
+                        return Ok(None);
+                    }
                     anyhow::bail!("Android 录屏未授权或已停止，请在被控手机上开启屏幕共享");
                 };
                 if self.last_android_frame == Some(frame.timestamp_us) {

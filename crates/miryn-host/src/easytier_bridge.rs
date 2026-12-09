@@ -165,10 +165,12 @@ fn mesh_command(
         "--rpc-portal",
         "0",
     ]);
-    if peer.host_str().is_some_and(|host| {
-        host.eq_ignore_ascii_case("localhost")
-            || host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
-    }) {
+    if cfg!(target_os = "android")
+        || peer.host_str().is_some_and(|host| {
+            host.eq_ignore_ascii_case("localhost")
+                || host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
+        })
+    {
         command.args(["--bind-device", "false"]);
     }
     if let Some((local, target)) = forward {

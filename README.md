@@ -4,7 +4,7 @@
 
 <br />
 
-[![Version](https://img.shields.io/badge/version-v1.1.0-0EA5E9?style=flat-square&logo=rust&logoColor=white)](https://github.com/HlONGlin/Miryn/releases)
+[![Version](https://img.shields.io/badge/version-v1.1.1-0EA5E9?style=flat-square&logo=rust&logoColor=white)](https://github.com/HlONGlin/Miryn/releases)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20Android-6366F1?style=flat-square)](#全平台能力矩阵)
 [![Transport](https://img.shields.io/badge/transport-QUIC%20TLS%201.3-10B981?style=flat-square)](#智能多链路与外部组网协同)
 [![Zero Plugins](https://img.shields.io/badge/plugins-Zero%20External%20Dependencies-F472B6?style=flat-square)](#核心引擎一览)

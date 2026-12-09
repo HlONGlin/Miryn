@@ -53,6 +53,7 @@ impl Drop for StagedDocument {
 
 pub(crate) fn setup(app: AppHandle) {
     let _ = APP.set(app);
+    configure_easytier_binary();
     if let Some(link) = EARLY_LINK
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -100,6 +101,51 @@ pub(crate) fn android_mesh_snapshot() -> Result<String> {
         let value = env.get_string(&result)?;
         Ok(value.into())
     })
+}
+
+fn configure_easytier_binary() {
+    if std::env::var_os("MIRYN_EASYTIER_BIN")
+        .map(std::path::PathBuf::from)
+        .is_some_and(|p| p.is_file())
+    {
+        return;
+    }
+    let Some(native) = NATIVE.get() else {
+        return;
+    };
+    let Ok(mut env) = native.vm.attach_current_thread() else {
+        return;
+    };
+    let class: &JClass<'_> = native.class.as_obj().into();
+    let dir: Option<String> = env
+        .with_local_frame::<_, _, jni::errors::Error>(4, |env| {
+            let result = env.call_static_method(
+                class,
+                "nativeLibraryDir",
+                "()Ljava/lang/String;",
+                &[],
+            );
+            if env.exception_check()? {
+                env.exception_clear()?;
+                return Ok(None);
+            }
+            let obj = result?.l()?;
+            if obj.is_null() {
+                return Ok(None);
+            }
+            let jstr = JString::from(obj);
+            let value = env.get_string(&jstr)?;
+            Ok(Some(value.into()))
+        })
+        .ok()
+        .flatten();
+    if let Some(dir) = dir {
+        let candidate = std::path::PathBuf::from(dir).join("libeasytier_core.so");
+        if candidate.is_file() {
+            std::env::set_var("MIRYN_EASYTIER_BIN", &candidate);
+            tracing::info!(path = %candidate.display(), "configured bundled Android easytier-core");
+        }
+    }
 }
 
 #[tauri::command]
@@ -331,6 +377,7 @@ pub(crate) fn discard_upload(path: &str) {
 pub extern "system" fn Java_io_miryn_desktop_MirynNative_nativeInit(env: JNIEnv, class: JClass) {
     if let (Ok(vm), Ok(class)) = (env.get_java_vm(), env.new_global_ref(class)) {
         let _ = NATIVE.set(Native { vm, class });
+        configure_easytier_binary();
     }
 }
 

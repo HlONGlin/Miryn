@@ -43,6 +43,13 @@ pub fn capture_stopped(generation: i64) {
     }
 }
 
+pub(crate) fn is_capture_active() -> bool {
+    FRAME
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .active
+}
+
 pub(crate) fn frame() -> Option<Arc<RawFrame>> {
     FRAME
         .lock()

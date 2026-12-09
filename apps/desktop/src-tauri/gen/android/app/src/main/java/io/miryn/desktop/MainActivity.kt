@@ -287,6 +287,9 @@ object MirynNative {
     @JvmStatic fun meshSnapshot(): String =
         activity.get()?.let { MeshSnapshot.read(it) } ?: "{}"
 
+    @JvmStatic fun nativeLibraryDir(): String? =
+        activity.get()?.applicationInfo?.nativeLibraryDir
+
     @JvmStatic fun launchApp(packageName: String): Boolean {
         val view = activity.get() ?: return false
         if (packageName !in MeshSnapshot.packages.values) return false

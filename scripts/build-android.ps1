@@ -4,7 +4,8 @@ param(
     [string]$NdkVersion = '28.2.13676358',
     [string]$JavaHome = 'C:\tool\java\jdk-21.0.6',
     [string]$CargoTargetDir = (Join-Path $env:TEMP 'miryn-android-target'),
-    [string]$SigningProfileDir = 'E:\bulid\Miryn-signing-20261207'
+    [string]$SigningProfileDir = 'E:\bulid\Miryn-signing-20261207',
+    [string]$EasyTierVersion = 'v2.6.4'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -69,6 +70,26 @@ try {
     $env:MIRYN_ANDROID_KEY_PASSWORD = $props['keyPassword']
     Write-Output "Using Frostmark signing profile: $SigningProfileDir"
 
+    # Stage static ARM64 easytier-core as libeasytier_core.so so Android 10+ W^X allows executing it.
+    $jniArm64 = Join-Path $android 'app\src\main\jniLibs\arm64-v8a'
+    New-Item -ItemType Directory -Force -Path $jniArm64 | Out-Null
+    $easytierDest = Join-Path $jniArm64 'libeasytier_core.so'
+    $easytierCacheDir = Join-Path $env:TEMP "miryn-android-easytier-$EasyTierVersion"
+    $easytierCachedBin = Join-Path $easytierCacheDir 'easytier-linux-aarch64\easytier-core'
+    if (-not (Test-Path -LiteralPath $easytierCachedBin -PathType Leaf)) {
+        New-Item -ItemType Directory -Force -Path $easytierCacheDir | Out-Null
+        $zipPath = Join-Path $easytierCacheDir "easytier-linux-aarch64-$EasyTierVersion.zip"
+        $downloadUrl = "https://github.com/EasyTier/EasyTier/releases/download/$EasyTierVersion/easytier-linux-aarch64-$EasyTierVersion.zip"
+        Write-Output "Downloading EasyTier ARM64 ($EasyTierVersion)..."
+        Invoke-WebRequest -Uri $downloadUrl -OutFile $zipPath -UseBasicParsing
+        Expand-Archive -Force -LiteralPath $zipPath -DestinationPath $easytierCacheDir
+    }
+    if (-not (Test-Path -LiteralPath $easytierCachedBin -PathType Leaf)) {
+        throw "Failed to stage ARM64 easytier-core binary at $easytierCachedBin"
+    }
+    Copy-Item -LiteralPath $easytierCachedBin -Destination $easytierDest -Force
+    Write-Output "Staged Android EasyTier binary: $easytierDest"
+
     $output = Join-Path $android "app\build\outputs\apk\arm64\$mode"
     $expectedApk = Join-Path $output "app-arm64-$mode.apk"
     # Force a fresh ZIP so Gradle incremental packaging does not retain old native-library padding.
@@ -96,8 +117,9 @@ try {
     try {
         $libraries = @($archive.Entries | Where-Object { $_.FullName -like 'lib/*.so' })
         if (-not ($libraries.FullName -contains 'lib/arm64-v8a/libmiryn_desktop_lib.so') -or
+            -not ($libraries.FullName -contains 'lib/arm64-v8a/libeasytier_core.so') -or
             ($libraries | Where-Object { $_.FullName -notlike 'lib/arm64-v8a/*' })) {
-            throw 'The APK does not contain an ARM64-only Miryn runtime.'
+            throw 'The APK does not contain an ARM64-only Miryn runtime with bundled libeasytier_core.so.'
         }
     } finally {
         $archive.Dispose()

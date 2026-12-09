@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
@@ -19,6 +20,7 @@ import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Log
 import android.view.WindowManager
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
@@ -66,7 +68,11 @@ class MirynScreenCaptureService : Service() {
         }
         if (projection != null) return START_NOT_STICKY
         runCatching {
-            startForeground(1, notification())
+            if (Build.VERSION.SDK_INT >= 29) {
+                startForeground(1, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+            } else {
+                startForeground(1, notification())
+            }
             val data = if (Build.VERSION.SDK_INT >= 33) {
                 intent.getParcelableExtra("consent", Intent::class.java)
             } else {
@@ -82,7 +88,10 @@ class MirynScreenCaptureService : Service() {
             configure(width, height)
             active = true
             MirynNative.nativeStatusChanged()
-        }.onFailure { stopSelf() }
+        }.onFailure { err ->
+            Log.e("MirynCapture", "Failed to start MediaProjection service", err)
+            stopSelf()
+        }
         return START_NOT_STICKY
     }
 
@@ -115,6 +124,22 @@ class MirynScreenCaptureService : Service() {
         val density = resources.displayMetrics.densityDpi
         val next = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3)
         val old = reader
+        val captureGeneration = generation
+        reader = next
+        screenSize = size
+        next.setOnImageAvailableListener({ source ->
+            if (reader !== source) return@setOnImageAvailableListener
+            source.acquireLatestImage()?.use { image ->
+                val now = SystemClock.elapsedRealtimeNanos()
+                if (reader === source && (lastFrame == 0L || now - lastFrame >= 32_000_000L)) {
+                    val plane = image.planes.first()
+                    if (plane.pixelStride == 4) {
+                        lastFrame = now
+                        MirynNative.nativeFrame(captureGeneration, plane.buffer.slice(), w, h, plane.rowStride, now / 1000)
+                    }
+                }
+            }
+        }, frames)
         try {
             val current = display
             if (current == null) {
@@ -125,26 +150,9 @@ class MirynScreenCaptureService : Service() {
                 current.resize(w, h, density)
                 current.surface = next.surface
             }
-            reader = next
-            screenSize = size
-            val captureGeneration = generation
-            frames.post {
-                old?.close()
-                next.setOnImageAvailableListener({ source ->
-                    if (reader !== source) return@setOnImageAvailableListener
-                    source.acquireLatestImage()?.use { image ->
-                        val now = SystemClock.elapsedRealtimeNanos()
-                        if (reader === source && now - lastFrame >= 32_000_000L) {
-                            val plane = image.planes.first()
-                            if (plane.pixelStride == 4) {
-                                lastFrame = now
-                                MirynNative.nativeFrame(captureGeneration, plane.buffer.slice(), w, h, plane.rowStride, now / 1000)
-                            }
-                        }
-                    }
-                }, frames)
-            }
+            frames.post { old?.close() }
         } catch (error: RuntimeException) {
+            reader = old
             next.close()
             throw error
         }
