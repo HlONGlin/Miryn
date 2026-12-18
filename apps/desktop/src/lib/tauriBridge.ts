@@ -167,7 +167,7 @@ export interface SshExit { sessionId: string; exitCode: number | null }
 export interface SshOpened { sessionId: string; route: string }
 export interface FileProgress { transferId: string; sent: number; total: number }
 export interface FileReceipt { ok: boolean; remotePath: string; sha256: string; bytes: number }
-export interface DesktopEvent<T> { deviceId: string; value: T }
+export interface DesktopEvent<T> { sessionId: string; deviceId: string; value: T }
 export interface RemoteDisplay { index: number; name: string; width: number; height: number; primary: boolean }
 export interface RemoteFileEntry { name: string; path: string; is_dir: boolean; size: number }
 export interface AutostartStatus { supported: boolean; enabled: boolean; detail: string }
@@ -434,8 +434,8 @@ export const bridge = {
       : item);
     return { sent: true, message: `${device.name} 已唤醒上线 · P2P 直连 11ms` };
   },
-  async startDesktop(device: Device, options: DesktopOptions, bridgeOptions?: BridgeConnectOptions, viewOnly = false): Promise<Telemetry> {
-    if (isNative) return invoke('start_desktop_session', { deviceId: device.id, sharp444: options.sharp444, vdd: options.vdd, bridgeOptions, viewOnly });
+  async startDesktop(sessionId: string, device: Device, options: DesktopOptions, bridgeOptions?: BridgeConnectOptions, viewOnly = false): Promise<Telemetry> {
+    if (isNative) return invoke('start_desktop_session', { sessionId, deviceId: device.id, sharp444: options.sharp444, vdd: options.vdd, bridgeOptions, viewOnly });
     previewDesktop = { device, options };
     return telemetry(device, options);
   },
@@ -491,6 +491,7 @@ export const bridge = {
   async desktopInput(event: DesktopInput, deviceId: string): Promise<void> {
     if (isNative) return invoke('send_desktop_input', { event, deviceId });
   },
+  lockChanged: (callback: (state: LockState) => void) => subscribe('app-lock-changed', callback),
   async getLockState(): Promise<LockState> {
     if (isNative) return invoke('get_lock_state');
     return { locked: previewLock.locked, hasPin: previewLock.pin !== null, autoLockMinutes: previewLock.autoLockMinutes };
@@ -583,6 +584,8 @@ export const bridge = {
   fileTransfer(deviceId: string, fileName: string, bytesBase64: string, transferId: string): Promise<FileReceipt> {
     return invoke('send_file_transfer', { deviceId, fileName, bytesBase64, transferId });
   },
+  pickUploads(): Promise<string[]> { return invoke('pick_upload_files'); },
+  cancelFileTransfer(transferId: string): Promise<boolean> { return invoke('cancel_file_transfer', { transferId }); },
   pickUpload(): Promise<string | null> { return invoke('pick_upload_file'); },
   discardUpload(path: string): Promise<void> { return invoke('discard_upload_file', { path }); },
   async getFileTransferDir(): Promise<FileTransferDirInfo> {

@@ -12,6 +12,7 @@ export function BridgeConnectModal() {
 function ConnectForm({ prompt }: { prompt: BridgePrompt }) {
   const { sessionPending, connectionError, accessKey, serverUrl, startSession } = useMirynStore();
   const dialog = useRef<HTMLDialogElement>(null);
+  const retry = useRef(!!prompt.route);
   const [result, setResult] = useState<BridgePreflight>();
   const [probeError, setProbeError] = useState('');
   const [tokenInput, setTokenInput] = useState('');
@@ -23,11 +24,11 @@ function ConnectForm({ prompt }: { prompt: BridgePrompt }) {
   const isRoom = target?.kind === 'room';
   const needsToken = probeError === '目标节点要求有效的 API 令牌';
   const [mode, setMode] = useState<BridgeMode>('auto');
-  const [auth, setAuth] = useState<'password' | 'approval'>('password');
+  const [auth, setAuth] = useState<'password' | 'approval'>(prompt.auth ?? 'password');
   const savedPassword = result?.resolvedServerUrl && result.resolvedServerUrl === serverUrl ? accessKey : '';
   const [enteredPassword, setEnteredPassword] = useState<string>();
   const [selectedType, setSelectedType] = useState<'desktop' | 'ssh'>();
-  const [viewOnly, setViewOnly] = useState(false);
+  const [viewOnly, setViewOnly] = useState(!!prompt.viewOnly);
   const password = enteredPassword ?? savedPassword;
   const device = result?.targetDevice ?? prompt.device;
   const type = prompt.type ?? selectedType ?? (device?.hasSsh && !device.hasDesktop ? 'ssh' : 'desktop');
@@ -48,9 +49,29 @@ function ConnectForm({ prompt }: { prompt: BridgePrompt }) {
     void bridge.bridgePreflight(prompt.input, apiToken, bootstrapPeer, prompt.savedDeviceId).then((preflight) => {
       if (!active) return;
       setResult(preflight);
-      setMode(preflight.options.find((route) => route.recommended && route.available)?.mode ??
+      // Only reuse a fresh route to the same device. Never retain an entered password or API token.
+      const route = preflight.options.find((item) => item.mode === prompt.route && item.available);
+      const store = useMirynStore.getState();
+      const saved = prompt.useSavedKey && preflight.resolvedServerUrl === store.serverUrl ? store.accessKey : '';
+      const approval = prompt.auth === 'approval';
+      if (retry.current && route && preflight.targetOnline && preflight.targetDevice?.hasDesktop &&
+          preflight.targetDevice.id === prompt.device?.id && preflight.targetDeviceId === prompt.device.id &&
+          (approval ? preflight.acceptsInteractiveApproval : !!saved)) {
+        retry.current = false;
+        void store.startSession({
+          device: preflight.targetDevice, type: 'desktop', viewOnly: prompt.viewOnly,
+          bridgeOptions: {
+            bridgeMode: route.mode, targetServerUrl: preflight.resolvedServerUrl, targetAddrs: route.targetAddrs,
+            directTarget: preflight.directTarget, apiToken,
+            ...(approval ? { authMode: 'approval' } : { authMode: 'password', password: saved }),
+          },
+        });
+      }
+      retry.current = false;
+      setMode(preflight.options.find((route) => route.mode === prompt.route && route.available)?.mode ??
+        preflight.options.find((route) => route.recommended && route.available)?.mode ??
         preflight.options.find((route) => route.available)?.mode ?? 'auto');
-    }).catch((error) => { if (active) setProbeError(errorText(error)); });
+    }).catch((error) => { if (active) { retry.current = false; setProbeError(errorText(error)); } });
     return () => { active = false; };
   }, [prompt, apiToken, bootstrapPeer, probeAttempt]);
 

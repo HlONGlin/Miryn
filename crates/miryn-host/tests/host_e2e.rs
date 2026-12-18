@@ -1580,6 +1580,112 @@ impl Drop for AbortTask {
 }
 
 #[tokio::test]
+async fn rapid_desktop_reconnect_waits_for_previous_session_release() -> Result<()> {
+    timeout(Duration::from_secs(15), async {
+        let fixture = Fixture::launch(Route::Direct).await?;
+        let first = fixture.connect().await?;
+        let (mut send1, mut recv1) = first.open_stream(STREAM_TAG_DESKTOP, 10).await?;
+        write_frame(
+            &mut send1,
+            &ClientDesktopMsg::Start {
+                sharp_444: false,
+                vdd: false,
+            },
+        )
+        .await?;
+        // Wait for first frame so host holds the desktop permit.
+        loop {
+            if matches!(read_frame::<_, HostDesktopMsg>(&mut recv1).await?, HostDesktopMsg::Frame(_)) {
+                break;
+            }
+        }
+        let second = fixture.connect().await?;
+        // Release the first session slightly after the second client requests desktop.
+        let stopper = tokio::spawn(async move {
+            sleep(Duration::from_millis(200)).await;
+            let _ = write_frame(&mut send1, &ClientDesktopMsg::Stop).await;
+            first.close();
+        });
+        let (mut send2, mut recv2) = second.open_stream(STREAM_TAG_DESKTOP, 10).await?;
+        write_frame(
+            &mut send2,
+            &ClientDesktopMsg::Start {
+                sharp_444: false,
+                vdd: false,
+            },
+        )
+        .await?;
+        let mut got_frame = false;
+        for _ in 0..8 {
+            match read_frame::<_, HostDesktopMsg>(&mut recv2).await? {
+                HostDesktopMsg::Frame(_) => {
+                    got_frame = true;
+                    break;
+                }
+                HostDesktopMsg::Error(error) => anyhow::bail!("unexpected error on reconnect: {error}"),
+                _ => {}
+            }
+        }
+        assert!(got_frame, "second desktop session should seamlessly acquire permit");
+        let _ = write_frame(&mut send2, &ClientDesktopMsg::Stop).await;
+        second.close();
+        stopper.await?;
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn host_capabilities_enforce_disabled_streams() -> Result<()> {
+    timeout(Duration::from_secs(20), async {
+        let fixture = Fixture::launch(Route::Direct).await?;
+        fixture
+            .host
+            .set_capabilities(miryn_host::config::HostCapabilities {
+                desktop: false,
+                tunnel: false,
+                ..miryn_host::config::HostCapabilities::default()
+            })
+            .await;
+        let conn = fixture.connect().await?;
+
+        // Disabled desktop stream returns policy error cleanly.
+        let (mut d_send, mut d_recv) = conn.open_stream(STREAM_TAG_DESKTOP, 10).await?;
+        write_frame(
+            &mut d_send,
+            &ClientDesktopMsg::Start {
+                sharp_444: false,
+                vdd: false,
+            },
+        )
+        .await?;
+        let HostDesktopMsg::Error(err) = read_frame(&mut d_recv).await? else {
+            anyhow::bail!("expected policy error for disabled desktop stream");
+        };
+        assert!(err.contains("禁用远程桌面"), "unexpected error: {err}");
+
+        // Disabled tunnel stream returns TunnelOpenResponse { accepted: false }.
+        let (mut t_send, mut t_recv) = conn.open_stream(miryn_host::protocol::STREAM_TAG_TUNNEL, 1).await?;
+        write_frame(
+            &mut t_send,
+            &miryn_host::protocol::TunnelOpenRequest {
+                target_host: "127.0.0.1".into(),
+                target_port: 80,
+                tcp: true,
+            },
+        )
+        .await?;
+        let resp: miryn_host::protocol::TunnelOpenResponse = read_frame(&mut t_recv).await?;
+        assert!(!resp.accepted);
+        assert!(resp.reason.as_deref().unwrap_or_default().contains("禁用"));
+
+        conn.close();
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
 async fn iroh_room_authenticates_over_offline_loopback() -> Result<()> {
     timeout(Duration::from_secs(45), iroh_roundtrip(true)).await?
 }

@@ -22,10 +22,21 @@ export function PipDesktopView({ deviceId }: { deviceId: string }) {
 
     const renderer = new CanvasVideoRenderer(target, ctx, {
       onDecoded: () => { if (active) setStatus(''); },
+      onFallback: () => {
+        if (active) void bridge.setDesktopCodec(deviceId, false, 60).catch((error) => {
+          if (active) setStatus(errorText(error));
+        });
+      },
       onNeedKeyframe: () => { if (active) void bridge.requestDesktopKeyframe(deviceId).catch(() => {}); },
       onError: (msg) => { if (active) setStatus(msg); },
     });
 
+    const lockListener = bridge.lockChanged(({ locked }) => {
+      if (active && locked) {
+        renderer.dispose();
+        setStatus('桌面已锁定');
+      }
+    });
     void bridge.subscribeDesktopFrames(deviceId, (buffer) => {
       if (active) renderer.pushFrame(buffer);
     }).then((stop) => {
@@ -33,7 +44,12 @@ export function PipDesktopView({ deviceId }: { deviceId: string }) {
       dispose = stop;
     }).catch((error) => { if (active) setStatus(errorText(error)); });
 
-    return () => { active = false; dispose?.(); renderer.dispose(); };
+    return () => {
+      active = false;
+      dispose?.();
+      renderer.dispose();
+      void lockListener.then((stop) => stop()).catch(() => {});
+    };
   }, [deviceId]);
 
   return <div className="pip-shell">

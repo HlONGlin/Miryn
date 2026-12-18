@@ -8,6 +8,62 @@ use std::{
 use anyhow::{ensure, Context, Result};
 use uuid::Uuid;
 
+/// Granular per-capability access policy enforced by `Host` on every incoming stream.
+/// All capabilities default to `true` for full backward compatibility and can be restricted
+/// via `MIRYN_ALLOW_*` environment variables or `Host::set_capabilities`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostCapabilities {
+    pub desktop: bool,
+    pub ssh: bool,
+    pub file_upload: bool,
+    pub file_download: bool,
+    pub audio: bool,
+    pub mic: bool,
+    pub tunnel: bool,
+    pub clipboard: bool,
+}
+
+impl Default for HostCapabilities {
+    fn default() -> Self {
+        Self {
+            desktop: true,
+            ssh: true,
+            file_upload: true,
+            file_download: true,
+            audio: true,
+            mic: true,
+            tunnel: true,
+            clipboard: true,
+        }
+    }
+}
+
+impl HostCapabilities {
+    pub fn from_env() -> Self {
+        Self {
+            desktop: env_bool("MIRYN_ALLOW_DESKTOP", true),
+            ssh: env_bool("MIRYN_ALLOW_SSH", true),
+            file_upload: env_bool("MIRYN_ALLOW_FILE_UPLOAD", true),
+            file_download: env_bool("MIRYN_ALLOW_FILE_DOWNLOAD", true),
+            audio: env_bool("MIRYN_ALLOW_AUDIO", true),
+            mic: env_bool("MIRYN_ALLOW_MIC", true),
+            tunnel: env_bool("MIRYN_ALLOW_TUNNEL", true),
+            clipboard: env_bool("MIRYN_ALLOW_CLIPBOARD", true),
+        }
+    }
+}
+
+fn env_bool(name: &str, default: bool) -> bool {
+    match env::var(name) {
+        Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
+            "0" | "false" | "no" | "off" => false,
+            "1" | "true" | "yes" | "on" => true,
+            _ => default,
+        },
+        Err(_) => default,
+    }
+}
+
 #[derive(Clone)]
 pub struct HostConfig {
     pub server_url: String,

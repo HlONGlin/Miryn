@@ -37,7 +37,10 @@ mod windows_input {
     use miryn_proto::MouseButton;
     use windows::Win32::UI::{
         Input::KeyboardAndMouse::*,
-        WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN},
+        WindowsAndMessaging::{
+            GetSystemMetrics, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
+            SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        },
     };
 
     #[derive(Default)]
@@ -47,10 +50,31 @@ mod windows_input {
 
     impl SendInputInjector {
         pub fn move_cursor_to(&self, x: i32, y: i32) -> Result<()> {
+            if crate::desktop_state::is_desktop_locked() {
+                return Ok(());
+            }
             let _guard = self
                 .serialized
                 .lock()
                 .map_err(|_| anyhow!("SendInput lock poisoned"))?;
+            let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+            let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+            let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
+            let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
+            if vw > 1 && vh > 1 {
+                let nx = normalize(x.saturating_sub(vx), vw);
+                let ny = normalize(y.saturating_sub(vy), vh);
+                let input = [mouse(
+                    MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE,
+                    nx,
+                    ny,
+                    0,
+                )];
+                let sent = unsafe { SendInput(&input, std::mem::size_of::<INPUT>() as i32) };
+                if sent == 1 {
+                    return Ok(());
+                }
+            }
             unsafe { windows::Win32::UI::WindowsAndMessaging::SetCursorPos(x, y) }?;
             Ok(())
         }
@@ -58,6 +82,9 @@ mod windows_input {
 
     impl InputInjector for SendInputInjector {
         fn inject(&self, event: &InputEvent) -> Result<()> {
+            if crate::desktop_state::is_desktop_locked() {
+                return Ok(());
+            }
             let _guard = self
                 .serialized
                 .lock()

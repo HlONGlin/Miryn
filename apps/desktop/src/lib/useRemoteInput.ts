@@ -91,7 +91,13 @@ export function useRemoteInput(deviceId: string, enabled: boolean, locked: boole
   useEffect(() => {
     if (!enabled) return;
     window.addEventListener('blur', release);
-    return () => { window.removeEventListener('blur', release); release(); };
+    const releaseHidden = () => { if (document.hidden) release(); };
+    document.addEventListener('visibilitychange', releaseHidden);
+    return () => {
+      window.removeEventListener('blur', release);
+      document.removeEventListener('visibilitychange', releaseHidden);
+      release();
+    };
   }, [enabled, deviceId]);
 
   useEffect(() => {

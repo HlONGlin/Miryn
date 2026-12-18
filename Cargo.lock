@@ -3335,7 +3335,7 @@ dependencies = [
 
 [[package]]
 name = "miryn-desktop"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -3469,12 +3469,14 @@ dependencies = [
  "bincode",
  "bytes",
  "chrono",
+ "hex",
  "miryn-proto",
  "quinn",
  "rcgen",
  "rustls",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "sqlx",
  "thiserror 2.0.21",
  "tokio",

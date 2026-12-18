@@ -124,6 +124,8 @@ pub(crate) struct CaptureVideo {
     pub(crate) prefer_h264: bool,
     #[cfg(target_os = "windows")]
     pub(crate) force_keyframe: bool,
+    #[cfg(target_os = "windows")]
+    pub(crate) bitrate_scale_pct: u16,
 }
 
 pub(crate) struct Capture {
@@ -216,6 +218,13 @@ impl Capture {
             .map(windows::NativeCapture::display_failures)
     }
 
+    #[cfg(target_os = "windows")]
+    pub(crate) fn lock_state(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+        self.native
+            .as_ref()
+            .map(windows::NativeCapture::lock_state)
+    }
+
     pub(crate) fn select_display(
         &mut self,
         display: DisplayRegion,
@@ -281,20 +290,40 @@ impl Capture {
             FramePixels::Black
         } else {
             #[cfg(target_os = "windows")]
-            let native_frame = if let Some(native) = &mut self.native {
-                match native
-                    .next(sharp, (self.config.width, self.config.height), video)
-                    .await
-                {
-                    Ok(None) => return Ok(None),
-                    Ok(frame) => frame,
-                    Err(error) => {
-                        tracing::trace!(%error, "DXGI capture waiting for an available desktop");
-                        None
-                    }
-                }
-            } else {
+            let native_frame = if self.config.mock {
                 None
+            } else {
+                if self.native.is_none() {
+                    self.native = windows::NativeCapture::new().ok();
+                }
+                if let Some(native) = &mut self.native {
+                    match native
+                        .next(sharp, (self.config.width, self.config.height), video)
+                        .await
+                    {
+                        Ok(None) => return Ok(None),
+                        Ok(frame) => frame,
+                        Err(error) => {
+                            tracing::debug!(%error, "Windows capture worker unavailable; restarting");
+                            self.native = windows::NativeCapture::new().ok();
+                            Some(CapturedFrame {
+                                width: dimensions.0,
+                                height: dimensions.1,
+                                pixels: FramePixels::Black,
+                                capture_ms: 0.0,
+                                encode_ms: 0.0,
+                            })
+                        }
+                    }
+                } else {
+                    Some(CapturedFrame {
+                        width: dimensions.0,
+                        height: dimensions.1,
+                        pixels: FramePixels::Black,
+                        capture_ms: 0.0,
+                        encode_ms: 0.0,
+                    })
+                }
             };
             #[cfg(target_os = "linux")]
             let native_frame = self.native_frame(sharp, video.target_fps).await;
@@ -338,7 +367,7 @@ impl Capture {
                     timings = Some((native.capture_ms, native.encode_ms));
                     native.pixels
                 }
-                None => {
+                None if self.config.mock => {
                     let frame = self.mock.capture_frame()?;
                     dimensions = (frame.width, frame.height);
                     let target = self.resolution.or_else(|| {
@@ -368,6 +397,7 @@ impl Capture {
                         FramePixels::Rgba(frame.rgba)
                     }
                 }
+                None => FramePixels::Black,
             }
         };
         self.dimensions = dimensions;
@@ -602,6 +632,46 @@ mod tests {
         assert!(bytes.len() <= super::MAX_JPEG_BYTES);
         let decoded = image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg)?;
         assert_eq!((decoded.width(), decoded.height()), (5120, 2160));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn non_mock_capture_never_falls_back_to_mock_rgba() -> Result<()> {
+        let mut capture = super::Capture::new(crate::config::CaptureConfig {
+            mock: false,
+            width: 320,
+            height: 180,
+            fps: 30,
+            #[cfg(target_os = "linux")]
+            display: ":99".into(),
+            #[cfg(target_os = "linux")]
+            xauthority: None,
+        });
+        for _ in 0..5 {
+            if let Some(frame) = capture
+                .next(
+                    false,
+                    false,
+                    super::CaptureVideo {
+                        target_fps: 30,
+                        #[cfg(target_os = "windows")]
+                        prefer_h264: false,
+                        #[cfg(target_os = "windows")]
+                        force_keyframe: true,
+                        #[cfg(target_os = "windows")]
+                        bitrate_scale_pct: 100,
+                    },
+                )
+                .await?
+            {
+                assert!(
+                    !matches!(frame.pixels, FramePixels::Rgba(_)),
+                    "non-mock capture must never fall back to MockCapturer RGBA"
+                );
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
         Ok(())
     }
 }

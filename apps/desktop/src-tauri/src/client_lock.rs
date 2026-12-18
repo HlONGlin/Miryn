@@ -18,11 +18,11 @@ struct LockConfig {
     auto_lock_minutes: u32,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LockState {
-    locked: bool,
-    has_pin: bool,
+    pub(crate) locked: bool,
+    pub(crate) has_pin: bool,
     auto_lock_minutes: u32,
 }
 

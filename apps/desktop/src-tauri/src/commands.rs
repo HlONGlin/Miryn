@@ -60,20 +60,31 @@ fn display_error(error: impl std::fmt::Display) -> String {
 
 async fn require_unlocked(state: &AppState) -> Ipc<()> {
     if state.is_locked().await {
-        return Err("应用已锁定，请先输入 PIN 解锁".into());
+        return Err("系统桌面或应用已锁定，请先解锁".into());
     }
     Ok(())
 }
 
 #[tauri::command]
 pub async fn get_lock_state(state: State<'_, AppState>) -> Ipc<LockState> {
-    Ok(state.client_lock.status().await)
+    let _transition = state.lock_transition.lock().await;
+    let mut status = state.client_lock.status().await;
+    status.locked |= state.is_locked().await;
+    Ok(status)
 }
 
 #[tauri::command]
 pub async fn lock_app(_app: AppHandle, state: State<'_, AppState>) -> Ipc<LockState> {
     let _transition = state.lock_transition.lock().await;
     let locked = state.client_lock.lock().await.map_err(display_error)?;
+    suspend_desktop(&_app, &state, &locked).await;
+    Ok(locked)
+}
+
+async fn suspend_desktop(_app: &AppHandle, state: &AppState, locked: &LockState) {
+    state.approvals.dismiss_all();
+    _app.state::<TransferRegistry>().cancel_all();
+    let _ = _app.emit("app-lock-changed", locked);
     #[cfg(not(target_os = "android"))]
     if let Some(window) = _app.get_webview_window("pip") {
         let _ = window.hide();
@@ -87,15 +98,66 @@ pub async fn lock_app(_app: AppHandle, state: State<'_, AppState>) -> Ipc<LockSt
         }
         None => {}
     }
-    Ok(locked)
+}
+
+#[cfg(windows)]
+pub(crate) async fn watch_desktop_lock(app: AppHandle) {
+    let state = app.state::<AppState>();
+    let _ = state.until_shutdown(monitor_lock(&app, &state)).await;
+}
+
+#[cfg(windows)]
+async fn monitor_lock(app: &AppHandle, state: &AppState) -> Result<()> {
+    use std::sync::atomic::Ordering;
+    let mut tick = tokio::time::interval(Duration::from_millis(300));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tick.tick().await;
+        let locked = miryn_media::desktop_state::is_desktop_locked();
+        if locked == state.system_locked.load(Ordering::Acquire) {
+            continue;
+        }
+        let _transition = state.lock_transition.lock().await;
+        if locked {
+            state.system_locked.store(true, Ordering::Release);
+            let mut status = state.client_lock.status().await;
+            if status.has_pin {
+                let _ = state.client_lock.lock().await;
+            }
+            status.locked = true;
+            suspend_desktop(app, state, &status).await;
+        } else {
+            let status = state.client_lock.status().await;
+            let mut desktop = state.desktop.lock().await;
+            if miryn_media::desktop_state::is_desktop_locked() {
+                continue;
+            }
+            state.system_locked.store(false, Ordering::Release);
+            if !status.locked {
+                if let Some(ActiveDesktop::Remote(remote)) = desktop.as_mut() {
+                    remote.resume_after_unlock().await;
+                }
+            }
+            let _ = app.emit("app-lock-changed", status);
+        }
+    }
 }
 
 #[tauri::command]
-pub async fn unlock_app(state: State<'_, AppState>, pin: String) -> Ipc<bool> {
+pub async fn unlock_app(app: AppHandle, state: State<'_, AppState>, pin: String) -> Ipc<bool> {
     let _transition = state.lock_transition.lock().await;
     let mut desktop = state.desktop.lock().await;
+    if state.system_locked.load(std::sync::atomic::Ordering::Acquire)
+        || miryn_media::desktop_state::is_desktop_locked() {
+        return Ok(false);
+    }
     let unlocked = state.client_lock.unlock(pin).await.map_err(display_error)?;
     if unlocked {
+        if miryn_media::desktop_state::is_desktop_locked() {
+            let _ = state.client_lock.lock().await;
+            return Ok(false);
+        }
+        let _ = app.emit("app-lock-changed", state.client_lock.status().await);
         if let Some(ActiveDesktop::Remote(remote)) = desktop.as_mut() {
             remote.resume_after_unlock().await;
         }
@@ -110,6 +172,8 @@ pub async fn set_lock_pin(
     current_pin: Option<String>,
     auto_lock_minutes: Option<u32>,
 ) -> Ipc<LockState> {
+    let _transition = state.lock_transition.lock().await;
+    require_unlocked(&state).await?;
     state
         .client_lock
         .set_pin(pin, current_pin, auto_lock_minutes)
@@ -119,6 +183,8 @@ pub async fn set_lock_pin(
 
 #[tauri::command]
 pub async fn clear_lock_pin(state: State<'_, AppState>, pin: String) -> Ipc<LockState> {
+    let _transition = state.lock_transition.lock().await;
+    require_unlocked(&state).await?;
     state
         .client_lock
         .clear_pin(pin)
@@ -139,6 +205,7 @@ pub async fn set_auto_lock_minutes(state: State<'_, AppState>, minutes: u32) -> 
 
 #[tauri::command]
 pub async fn list_tunnel_rules(state: State<'_, AppState>) -> Ipc<Vec<TunnelRuleInfo>> {
+    require_unlocked(&state).await?;
     Ok(state.tunnels.lock().await.list_rules())
 }
 
@@ -169,6 +236,7 @@ pub async fn remove_tunnel_rule(
     state: State<'_, AppState>,
     id: String,
 ) -> Ipc<Vec<TunnelRuleInfo>> {
+    require_unlocked(&state).await?;
     Ok(state.tunnels.lock().await.remove_rule(&id).await)
 }
 
@@ -191,6 +259,7 @@ pub async fn start_socks5_proxy(state: State<'_, AppState>, port: u16) -> Ipc<So
 
 #[tauri::command]
 pub async fn stop_socks5_proxy(state: State<'_, AppState>) -> Ipc<Socks5Status> {
+    require_unlocked(&state).await?;
     Ok(state.tunnels.lock().await.stop_socks().await)
 }
 
@@ -342,6 +411,7 @@ pub async fn bridge_preflight(
     bootstrap_peer: Option<String>,
     saved_device_id: Option<String>,
 ) -> Ipc<PreflightResult> {
+    require_unlocked(&state).await?;
     state
         .until_shutdown(bridge::preflight(
             &state,
@@ -595,6 +665,7 @@ pub async fn start_desktop_session(
     app: AppHandle,
     state: State<'_, AppState>,
     device_id: String,
+    session_id: String,
     sharp_444: bool,
     vdd: bool,
     access_key: Option<String>,
@@ -608,6 +679,7 @@ pub async fn start_desktop_session(
             &state,
             &device_id,
             DesktopStartOptions {
+                session_id,
                 sharp: sharp_444,
                 vdd,
                 access_key: access_key.as_deref(),
@@ -620,6 +692,7 @@ pub async fn start_desktop_session(
 }
 
 struct DesktopStartOptions<'a> {
+    session_id: String,
     sharp: bool,
     vdd: bool,
     access_key: Option<&'a str>,
@@ -631,19 +704,31 @@ async fn start_desktop(
     app: AppHandle,
     state: &AppState,
     device_id: &str,
-    DesktopStartOptions { sharp, vdd, access_key, bridge: bridge_options, view_only }: DesktopStartOptions<'_>,
+    DesktopStartOptions {
+        session_id,
+        sharp,
+        vdd,
+        access_key,
+        bridge: bridge_options,
+        view_only,
+    }: DesktopStartOptions<'_>,
 ) -> Result<DesktopTelemetry> {
     let mut session = state.desktop.lock().await;
+    if matches!(session.as_ref(), Some(ActiveDesktop::Remote(remote)) if remote.is_finished()) {
+        session.take();
+    }
     ensure!(session.is_none(), "请先断开当前桌面会话");
     if let Some(options) = bridge_options {
         let (connection, record) = bridge::connect(state, device_id, options).await?;
         let remote =
-            RemoteDesktop::start(app, connection, device_id.to_owned(), sharp, vdd, view_only)
+            RemoteDesktop::start(app, connection, session_id, device_id.to_owned(), sharp, vdd, view_only)
                 .await?;
         let telemetry = remote.telemetry()?;
         state
             .remember_device(record, &remote.connection, true)
             .await;
+        ensure!(!state.is_locked().await, "桌面已锁定");
+        ensure!(!remote.is_finished(), "桌面连接已结束");
         *session = Some(ActiveDesktop::Remote(remote));
         return Ok(telemetry);
     }
@@ -656,11 +741,13 @@ async fn start_desktop(
         let connection = state.connect_to(device_id, access_key).await?;
         let record = SavedDeviceRecord::new(device_id, Some(&device), device_id.into(), "auto");
         let remote =
-            RemoteDesktop::start(app, connection, device.id, sharp, vdd, view_only).await?;
+            RemoteDesktop::start(app, connection, session_id, device.id, sharp, vdd, view_only).await?;
         let telemetry = remote.telemetry()?;
         state
             .remember_device(record, &remote.connection, true)
             .await;
+        ensure!(!state.is_locked().await, "桌面已锁定");
+        ensure!(!remote.is_finished(), "桌面连接已结束");
         *session = Some(ActiveDesktop::Remote(remote));
         return Ok(telemetry);
     }
@@ -676,16 +763,12 @@ async fn start_desktop(
         None
     };
     let (engine, next, telemetry) = tokio::task::spawn_blocking(move || {
-        let mut mock = !local;
+        let mock = !local;
         let capturer: Box<dyn ScreenCapturer> = if local {
-            match create_capturer(false) {
-                Ok(capturer) => capturer,
-                Err(error) => {
-                    tracing::debug!(%error, "native capture unavailable");
-                    mock = true;
-                    Box::new(MockCapturer::new(320, 180))
-                }
-            }
+            create_capturer(false).map_err(|error| {
+                tracing::debug!(%error, "native capture unavailable for local preview");
+                anyhow::anyhow!("无法初始化本机桌面采集，请确认桌面未锁定且图形权限可用")
+            })?
         } else {
             Box::new(MockCapturer::new(320, 180))
         };
@@ -734,6 +817,7 @@ async fn start_desktop(
     })
     .await??;
     *state.media_engine.lock().await = engine;
+    ensure!(!state.is_locked().await, "桌面已锁定");
     *session = Some(ActiveDesktop::Local(next));
     let device_id = device_id.to_owned();
     let task = tauri::async_runtime::spawn(async move {
@@ -742,10 +826,13 @@ async fn start_desktop(
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tick.tick().await;
+            if state.is_locked().await {
+                continue;
+            }
             match desktop_frame(&state, None).await {
-                Ok(telemetry) => desktop_event(&app, &device_id, "desktop-frame-ready", telemetry),
+                Ok(telemetry) => desktop_event(&app, &session_id, &device_id, "desktop-frame-ready", telemetry),
                 Err(error) => {
-                    desktop_event(&app, &device_id, "desktop-session-ended", error.to_string());
+                    desktop_event(&app, &session_id, &device_id, "desktop-session-ended", error.to_string());
                     break;
                 }
             }
@@ -833,6 +920,7 @@ pub async fn update_desktop_options(
     vdd: bool,
     privacy_curtain: bool,
 ) -> Ipc<DesktopTelemetry> {
+    require_unlocked(&state).await?;
     desktop_frame(&state, Some((sharp_444, vdd, privacy_curtain)))
         .await
         .map_err(display_error)
@@ -840,6 +928,7 @@ pub async fn update_desktop_options(
 
 #[tauri::command]
 pub async fn get_desktop_telemetry(state: State<'_, AppState>) -> Ipc<DesktopTelemetry> {
+    require_unlocked(&state).await?;
     desktop_frame(&state, None).await.map_err(display_error)
 }
 
@@ -887,7 +976,9 @@ async fn desktop_frame(
     .await?;
     if result.is_ok() {
         next.channels = std::mem::take(&mut session.channels);
-        next.channels.publish(&next.frame);
+        if !state.is_locked().await {
+            next.channels.publish(&next.frame);
+        }
         *session = next;
     }
     result
@@ -1093,6 +1184,7 @@ pub async fn get_remote_displays(
     state: State<'_, AppState>,
     device_id: String,
 ) -> Ipc<Vec<DisplayInfo>> {
+    require_unlocked(&state).await?;
     let active = state.desktop.lock().await;
     Ok(match active.as_ref() {
         Some(ActiveDesktop::Remote(remote)) if remote.device_id == device_id => remote.displays(),
@@ -1106,6 +1198,7 @@ pub async fn select_remote_display(
     device_id: String,
     index: u32,
 ) -> Ipc<()> {
+    require_unlocked(&state).await?;
     let active = state.desktop.lock().await;
     let Some(ActiveDesktop::Remote(remote)) = active.as_ref() else {
         return Err("远端桌面会话未启动".into());
@@ -1223,7 +1316,6 @@ pub async fn pick_file_transfer_dir(
 
 #[tauri::command]
 pub async fn open_file_transfer_dir(state: State<'_, AppState>) -> Ipc<String> {
-    #[cfg(target_os = "android")]
     require_unlocked(&state).await?;
     let dir = state.file_transfer_dir().await;
     tokio::fs::create_dir_all(&dir)
@@ -1260,12 +1352,35 @@ pub async fn open_file_transfer_dir(state: State<'_, AppState>) -> Ipc<String> {
 
 #[cfg(not(target_os = "android"))]
 #[tauri::command]
-pub async fn pick_upload_file(app: AppHandle) -> Ipc<Option<String>> {
+pub async fn pick_upload_files(app: AppHandle, state: State<'_, AppState>) -> Ipc<Vec<String>> {
+    require_unlocked(&state).await?;
+    let (selected, result) = tokio::sync::oneshot::channel();
+    app.dialog().file().pick_files(move |paths| {
+        let _ = selected.send(paths);
+    });
+    let paths = result.await.map_err(display_error)?;
+    require_unlocked(&state).await?;
+    paths
+        .unwrap_or_default()
+        .into_iter()
+        .map(|path| {
+            path.into_path()
+                .map(|path| path.to_string_lossy().into_owned())
+                .map_err(display_error)
+        })
+        .collect()
+}
+
+#[cfg(not(target_os = "android"))]
+#[tauri::command]
+pub async fn pick_upload_file(app: AppHandle, state: State<'_, AppState>) -> Ipc<Option<String>> {
+    require_unlocked(&state).await?;
     let (selected, result) = tokio::sync::oneshot::channel();
     app.dialog().file().pick_file(move |path| {
         let _ = selected.send(path);
     });
     let path = result.await.map_err(display_error)?;
+    require_unlocked(&state).await?;
     path.map(|path| {
         path.into_path()
             .map(|path| path.to_string_lossy().into_owned())
@@ -1286,7 +1401,8 @@ pub async fn probe_mesh_ecosystem(
 
 #[cfg(not(target_os = "android"))]
 #[tauri::command]
-pub async fn pick_wireguard_conf(app: AppHandle) -> Ipc<Option<String>> {
+pub async fn pick_wireguard_conf(app: AppHandle, state: State<'_, AppState>) -> Ipc<Option<String>> {
+    require_unlocked(&state).await?;
     let (selected, result) = tokio::sync::oneshot::channel();
     app.dialog()
         .file()
@@ -1297,6 +1413,7 @@ pub async fn pick_wireguard_conf(app: AppHandle) -> Ipc<Option<String>> {
     let Some(path) = result.await.map_err(display_error)? else {
         return Ok(None);
     };
+    require_unlocked(&state).await?;
     let path = path.into_path().map_err(display_error)?;
     let metadata = tokio::fs::metadata(&path).await.map_err(display_error)?;
     if metadata.len() > 262144 {
@@ -1336,6 +1453,61 @@ async fn file_connection(state: &AppState, device_id: &str) -> Result<RemoteConn
     state.connect_to(device_id, None).await
 }
 
+#[derive(Default)]
+pub(crate) struct TransferRegistry(
+    std::sync::Mutex<std::collections::HashMap<String, Option<tokio::sync::oneshot::Sender<()>>>>,
+);
+
+impl TransferRegistry {
+    fn cancel_all(&self) {
+        for stop in self.0.lock().unwrap().values_mut().filter_map(Option::take) {
+            let _ = stop.send(());
+        }
+    }
+
+    fn cancel(&self, id: &str) -> bool {
+        let stop = self.0.lock().unwrap().get_mut(id).and_then(Option::take);
+        stop.is_some_and(|sender| sender.send(()).is_ok())
+    }
+
+    async fn run<T>(&self, id: &str, work: impl std::future::Future<Output = Result<T>>) -> Ipc<T> {
+        // Older clients may not provide an ID. Still cancel their work on lock.
+        let generated;
+        let id = if id.is_empty() {
+            generated = Uuid::new_v4().to_string();
+            generated.as_str()
+        } else {
+            id
+        };
+        let (stop, cancelled) = tokio::sync::oneshot::channel();
+        {
+            let mut jobs = self.0.lock().unwrap();
+            if jobs.contains_key(id) {
+                return Err("传输任务已存在".into());
+            }
+            jobs.insert(id.into(), Some(stop));
+        }
+        struct Registration<'a>(&'a TransferRegistry, &'a str);
+        impl Drop for Registration<'_> {
+            fn drop(&mut self) {
+                let TransferRegistry(jobs) = self.0;
+                jobs.lock().unwrap().remove(self.1);
+            }
+        }
+        let _registration = Registration(self, id);
+        tokio::select! {
+            biased;
+            _ = cancelled => Err("传输已取消".into()),
+            result = work => result.map_err(display_error),
+        }
+    }
+}
+
+#[tauri::command]
+pub fn cancel_file_transfer(app: AppHandle, transfer_id: String) -> bool {
+    app.state::<TransferRegistry>().cancel(&transfer_id)
+}
+
 #[tauri::command]
 pub async fn send_file_from_disk(
     app: AppHandle,
@@ -1345,13 +1517,15 @@ pub async fn send_file_from_disk(
     transfer_id: String,
 ) -> Ipc<FileReceipt> {
     #[cfg(target_os = "android")]
-    let document = crate::android::take_upload(&local_path).ok_or("Android 暂存文件已过期，请重新选择")?;
+    let document =
+        crate::android::take_upload(&local_path).ok_or("Android 暂存文件已过期，请重新选择")?;
     #[cfg(target_os = "android")]
     let path = document.path();
     #[cfg(not(target_os = "android"))]
     let path = Path::new(&local_path);
-    require_unlocked(&state).await?;
-    async {
+    let jobs = app.state::<TransferRegistry>();
+    jobs.run(&transfer_id, async {
+        ensure!(!state.is_locked().await, "桌面已锁定");
         let connection = file_connection(&state, &device_id).await?;
         let (send, recv) = connection.open_stream(STREAM_TAG_FILE, -10).await?;
         file::send_file_from_path(
@@ -1361,9 +1535,8 @@ pub async fn send_file_from_disk(
             file_progress(&app, "file-transfer-progress", &transfer_id),
         )
         .await
-    }
+    })
     .await
-    .map_err(display_error)
 }
 
 #[tauri::command]
@@ -1395,8 +1568,9 @@ pub async fn download_remote_file(
     file_name: String,
     transfer_id: Option<String>,
 ) -> Ipc<FileReceipt> {
-    require_unlocked(&state).await?;
-    async {
+    let jobs = app.state::<TransferRegistry>();
+    jobs.run(transfer_id.as_deref().unwrap_or_default(), async {
+        ensure!(!state.is_locked().await, "桌面已锁定");
         let mut parts = Path::new(&file_name).components();
         ensure!(
             matches!(parts.next(), Some(Component::Normal(name)) if name == file_name.as_str())
@@ -1423,9 +1597,8 @@ pub async fn download_remote_file(
             ),
         )
         .await
-    }
+    })
     .await
-    .map_err(display_error)
 }
 
 async fn available_download_path(folder: &Path, name: &str) -> Result<PathBuf> {
@@ -1468,8 +1641,9 @@ pub async fn send_file_transfer(
     bytes_base64: String,
     transfer_id: Option<String>,
 ) -> Ipc<FileReceipt> {
-    require_unlocked(&state).await?;
-    async {
+    let jobs = app.state::<TransferRegistry>();
+    jobs.run(transfer_id.as_deref().unwrap_or_default(), async {
+        ensure!(!state.is_locked().await, "桌面已锁定");
         ensure!(
             bytes_base64.len() <= MAX_FILE_BYTES.div_ceil(3) * 4,
             "文件超过 64 MiB 上限"
@@ -1489,9 +1663,8 @@ pub async fn send_file_transfer(
             ),
         )
         .await
-    }
+    })
     .await
-    .map_err(display_error)
 }
 
 fn file_progress<'a>(
@@ -1517,7 +1690,12 @@ fn file_progress<'a>(
 }
 
 #[tauri::command]
-pub async fn stop_desktop_session(state: State<'_, AppState>) -> Ipc<()> {
+pub async fn stop_desktop_session(_app: AppHandle, state: State<'_, AppState>) -> Ipc<()> {
+    #[cfg(not(target_os = "android"))]
+    if let Some(window) = _app.get_webview_window("pip") {
+        let _ = window.hide();
+        let _ = window.close();
+    }
     if let Some(task) = state.local_capture.lock().await.take() {
         task.abort();
     }
@@ -1892,7 +2070,9 @@ pub async fn close_pip_window(app: AppHandle, state: State<'_, AppState>) -> Ipc
     if let Some(window) = app.get_webview_window("pip") {
         window.close().map_err(display_error)?;
     }
-    crate::tray::restore(&app);
+    if !state.is_locked().await {
+        crate::tray::restore(&app);
+    }
     Ok(())
 }
 
@@ -1964,4 +2144,29 @@ pub async fn pick_file_transfer_dir(
 ) -> Ipc<Option<crate::state::FileTransferDirInfo>> {
     require_unlocked(&state).await?;
     Ok(Some(state.file_transfer_dir_choices().await))
+}
+
+#[cfg(test)]
+mod transfer_tests {
+    use super::TransferRegistry;
+
+    #[tokio::test]
+    async fn cancellation_targets_one_transfer_and_lock_stops_the_rest() {
+        let jobs = TransferRegistry::default();
+        let never = || std::future::pending::<anyhow::Result<()>>();
+        let (first, second, ()) = tokio::join!(
+            biased;
+            jobs.run("first", never()),
+            jobs.run("second", never()),
+            async {
+                assert!(jobs.cancel("first"));
+                assert!(!jobs.cancel("first"));
+                assert!(jobs.run("second", async { Ok(()) }).await.is_err());
+                jobs.cancel_all();
+            }
+        );
+        assert!(first.is_err() && second.is_err());
+        assert!(jobs.0.lock().unwrap().is_empty());
+        assert!(jobs.run("first", async { Ok(()) }).await.is_ok());
+    }
 }

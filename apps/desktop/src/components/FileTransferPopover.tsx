@@ -5,8 +5,12 @@ import { useMirynStore } from '../stores/useMirynStore';
 import { FileTransferDirectorySheet } from './FileTransferDirectorySheet';
 import { MobileSheet } from './MobileSheet';
 import { touchFeedback } from '../lib/useMobileDesktopInput';
+import { FileQueue, type Transfer } from '../lib/fileQueue';
 
-type Transfer = { name: string; percent: number; status: 'active' | 'verifying' | 'complete' | 'failed'; savedPath?: string };
+const labels = {
+  queued: '排队中', active: '传输中', verifying: '校验中', cancelling: '取消中',
+  cancelled: '已取消', failed: '失败', complete: '已完成',
+};
 const base64Limit = 64 * 1024 * 1024;
 
 function base64(file: File): Promise<string> {
@@ -34,12 +38,21 @@ export function FileTransferPopover({ open, remote, deviceId, onClose }: {
   const [entries, setEntries] = useState<RemoteFileEntry[]>([]);
   const [loading, setLoading] = useState(false);
   const [browseError, setBrowseError] = useState('');
-  const [transfer, setTransfer] = useState<Transfer>();
+  const [items, setItems] = useState<Transfer[]>([]);
+  const [queue] = useState(() => new FileQueue(setItems));
   const [refresh, setRefresh] = useState(0);
   const [picking, setPicking] = useState(false);
   const [localDir, setLocalDir] = useState<FileTransferDirInfo | null>(null);
   const [dirSheet, setDirSheet] = useState(false);
-  const transferring = useRef(false);
+  useEffect(() => {
+    const unsubscribe = useMirynStore.subscribe(({ lockState }) => {
+      if (lockState.locked) {
+        pickerScope.current = null;
+        queue.clear();
+      }
+    });
+    return () => { unsubscribe(); queue.clear(); };
+  }, [deviceId, queue]);
   const pickerScope = useRef<object | null>(null);
   const dropArea = useRef<HTMLButtonElement>(null);
   const input = useRef<HTMLInputElement>(null);
@@ -73,56 +86,58 @@ export function FileTransferPopover({ open, remote, deviceId, onClose }: {
     catch (error) { notify(errorText(error)); }
   }
 
-  async function transferFile(name: string, disk: boolean, work: (id: string) => Promise<FileReceipt>) {
-    if (transferring.current) return;
-    transferring.current = true;
-    const id = crypto.randomUUID();
-    const update = (percent: number, status: Transfer['status'], savedPath?: string) => setTransfer({ name, percent, status, savedPath });
-    update(0, 'active');
-    let unlisten: (() => void) | undefined;
-    try {
-      unlisten = await bridge.fileProgress((progress) => {
-        if (progress.transferId !== id) return;
-        const done = progress.sent === progress.total;
-        update(done ? 99 : Math.floor(progress.sent / progress.total * 100), done ? 'verifying' : 'active');
+  function transferFile(name: string, disk: boolean, work: (id: string, signal: AbortSignal) => Promise<FileReceipt>, cleanup?: () => void) {
+    if (useMirynStore.getState().lockState.locked) { cleanup?.(); return; }
+    queue.enqueue(name, async (signal, progress) => {
+      const id = crypto.randomUUID();
+      const unlisten = await bridge.fileProgress((event) => {
+        if (event.transferId === id) progress(event.sent, event.total);
       }, disk);
-      const receipt = await work(id);
-      update(100, 'complete', receipt.remotePath);
-      setRefresh((value) => value + 1);
-      notify(`文件已校验并保存 · ${receipt.remotePath}`);
-    } catch (error) {
-      update(0, 'failed');
-      notify(errorText(error));
-    } finally {
-      transferring.current = false;
-      unlisten?.();
-    }
+      const cancel = () => { void bridge.cancelFileTransfer(id).catch(() => {}); };
+      try {
+        signal.throwIfAborted();
+        signal.addEventListener('abort', cancel, { once: true });
+        const receipt = await work(id, signal);
+        if (!signal.aborted) setRefresh(value => value + 1);
+        return receipt.remotePath;
+      } finally {
+        signal.removeEventListener('abort', cancel);
+        unlisten();
+      }
+    }, cleanup);
   }
 
   function uploadPath(path: string) {
     const name = path.replaceAll(String.fromCharCode(92), '/').split('/').at(-1) || path;
-    return transferFile(name, true, (id) => bridge.fileFromDisk(deviceId, path, id));
+    transferFile(name, true, id => bridge.fileFromDisk(deviceId, path, id),
+      isAndroid ? () => { void bridge.discardUpload(path).catch(() => {}); } : undefined);
   }
 
   async function pick() {
     if (!remote) { input.current?.click(); return; }
     const scope = pickerScope.current;
     setPicking(true);
-    let path: string | null = null;
     try {
-      path = await bridge.pickUpload();
-      if (path && scope && pickerScope.current === scope) await uploadPath(path);
+      const paths = isAndroid ? [await bridge.pickUpload()] : await bridge.pickUploads();
+      queue.batch(() => {
+        for (const path of paths) {
+          if (!path) continue;
+          if (scope && pickerScope.current === scope) uploadPath(path);
+          else if (isAndroid) void bridge.discardUpload(path).catch(() => {});
+        }
+      });
     } catch (error) { notify(errorText(error)); }
-    finally {
-      if (isAndroid && path) await bridge.discardUpload(path).catch(() => {});
-      setPicking(false);
-    }
+    finally { setPicking(false); }
   }
 
   function uploadFallback(file: File) {
     if (!isNative) { notify('已接收预览文件'); return; }
-    if (file.size > base64Limit) { notify('请点击选择文件，从磁盘流式发送大文件'); return; }
-    void transferFile(file.name, false, async (id) => bridge.fileTransfer(deviceId, file.name, await base64(file), id));
+    transferFile(file.name, false, async (id, signal) => {
+      if (file.size > base64Limit) throw Error('请从磁盘选择大文件以流式发送');
+      const bytes = await base64(file);
+      signal.throwIfAborted();
+      return bridge.fileTransfer(deviceId, file.name, bytes, id);
+    });
   }
 
   useEffect(() => {
@@ -134,8 +149,8 @@ export function FileTransferPopover({ open, remote, deviceId, onClose }: {
       const bounds = dropArea.current?.getBoundingClientRect();
       const x = point.x / window.devicePixelRatio;
       const y = point.y / window.devicePixelRatio;
-      if (bounds && x >= bounds.left && x <= bounds.right && y >= bounds.top && y <= bounds.bottom && paths[0]) {
-        void uploadPath(paths[0]);
+      if (bounds && x >= bounds.left && x <= bounds.right && y >= bounds.top && y <= bounds.bottom) {
+        queue.batch(() => paths.forEach(uploadPath));
       }
     }).then((stop) => { if (alive) dispose = stop; else stop(); }).catch((error) => { if (alive) notify(errorText(error)); });
     return () => { alive = false; dispose?.(); };
@@ -155,7 +170,7 @@ export function FileTransferPopover({ open, remote, deviceId, onClose }: {
   }, [deviceId, dir, open, tab, remote, refresh]);
 
   if (!open) return null;
-  const busy = picking || transfer?.status === 'active' || transfer?.status === 'verifying';
+  const busy = picking || (isAndroid && items.some(item => ['queued', 'active', 'verifying', 'cancelling'].includes(item.status)));
   const content = <>
     <div className="flex items-center justify-between gap-2">
       <div className="seg file-tabs" role="group" aria-label="文件快传方向">
@@ -180,18 +195,18 @@ export function FileTransferPopover({ open, remote, deviceId, onClose }: {
       notify(`本机快传目录已更新 · ${info.dir}`);
     }} />}
     {tab === 'send' ? <>
-      <input ref={input} type="file" hidden onChange={(event) => {
-        const file = event.currentTarget.files?.[0];
+      <input ref={input} type="file" multiple hidden onChange={(event) => {
+        const files = Array.from(event.currentTarget.files ?? []);
         event.currentTarget.value = '';
-        if (file) uploadFallback(file);
+        queue.batch(() => files.forEach(uploadFallback));
       }} />
       <button type="button" ref={dropArea} className="drop-area" disabled={(isNative && !remote) || busy}
         onClick={() => void pick()} onDragOver={(event) => event.preventDefault()} onDrop={(event) => {
           event.preventDefault();
-          if (event.dataTransfer.files[0]) uploadFallback(event.dataTransfer.files[0]);
+          if (!isNative || isAndroid) queue.batch(() => Array.from(event.dataTransfer.files).forEach(uploadFallback));
         }}>
         <Upload size={15} />
-        {isNative && !remote ? '当前会话没有文件传输通道' : isAndroid ? '选择要发送的文件' : '拖拽文件至此，或点击选择文件'}
+        {isNative && !remote ? '当前会话没有文件传输通道' : isAndroid ? '选择要发送的文件' : '拖入多个文件，或点击多选'}
       </button>
     </> : <>
       <div className="remote-file-directory mono">
@@ -207,24 +222,37 @@ export function FileTransferPopover({ open, remote, deviceId, onClose }: {
             </button> : <>
               <span className="truncate" title={entry.name}>{entry.name}</span>
               <span className="mono shrink-0">{sizeText(entry.size)}</span>
-              <button className="btn btn-ghost" type="button" disabled={busy} onClick={() => void transferFile(entry.name, true,
+              <button className="btn btn-ghost" type="button" onClick={() => transferFile(entry.name, true,
                 (id) => bridge.downloadFile(deviceId, entry.path, entry.name, id))}><Download size={13} />下载</button>
             </>}
           </div>)}
       </div>
     </>}
-    {transfer && <div aria-live="polite" className="file-transfer-state">
-      <div className="flex items-center justify-between gap-2">
-        <span className="mono truncate" title={transfer.name}>{transfer.name}</span>
-        <span className="mono shrink-0">{transfer.status === 'verifying' ? '校验中' : transfer.status === 'failed' ? '传输失败' : `${transfer.percent}%`}</span>
+    {items.length > 0 && <section className="file-transfer-state" aria-label="传输队列">
+      <div className="flex items-center justify-between">
+        <strong>传输队列 · {items.filter(item => item.status === 'complete').length}/{items.length} 已完成</strong>
+        <button className="quick-text-button" onClick={() => queue.dismissFinished()}>清除已结束</button>
       </div>
-      <div className="progress-bar" role="progressbar" aria-label={transfer.name} aria-valuenow={transfer.percent}>
-        <div style={{ width: `${transfer.percent}%` }} />
+      <div style={{ maxHeight: 'min(28vh, 200px)', overflowY: 'auto' }}>
+        {items.map(item => <div key={item.id} style={{ padding: '6px 0' }}>
+          <div className="flex items-center justify-between gap-2">
+            <span className="truncate" title={item.name}>{item.name}</span>
+            <span className="mono shrink-0">{item.status === 'active' ? item.percent + '%' : labels[item.status]}</span>
+            {['queued', 'active', 'verifying'].includes(item.status) &&
+              <button className="quick-text-button shrink-0" onClick={() => queue.cancel(item.id)}>取消</button>}
+            {['failed', 'cancelled'].includes(item.status) &&
+              <button className="quick-text-button shrink-0" disabled={!item.retryable && busy}
+                onClick={() => item.retryable ? queue.retry(item.id) : void pick()}>{item.retryable ? '重试' : '重选'}</button>}
+          </div>
+          <div className="progress-bar" role="progressbar" aria-label={item.name} aria-valuenow={item.percent}>
+            <div style={{ width: item.percent + '%' }} />
+          </div>
+          {(item.savedPath || item.error) && <div className="mono truncate" title={item.error || item.savedPath}>
+            {item.error || item.savedPath}
+          </div>}
+        </div>)}
       </div>
-      {transfer.savedPath && <div className="mono truncate" style={{ fontSize: '11px', opacity: 0.82, marginTop: '4px' }} title={transfer.savedPath}>
-        已保存至：{transfer.savedPath}
-      </div>}
-    </div>}
+    </section>}
   </>;
   return isAndroid
     ? <MobileSheet title="文件快传" className="android-remote-sheet" onClose={onClose}><div className="android-remote-files">{content}</div></MobileSheet>

@@ -85,6 +85,7 @@ pub struct MfH264Encoder {
     mft: EncoderMft,
     dimensions: (u32, u32),
     fps: u32,
+    bitrate_bps: u32,
     nv12: Vec<u8>,
     started: Instant,
     previous_time: Option<i64>,
@@ -94,10 +95,44 @@ pub struct MfH264Encoder {
 impl MfH264Encoder {
     /// Prefer a hardware transform and fall back to the built-in software encoder.
     pub fn new(width: u32, height: u32, fps: u32) -> Result<Self> {
-        Self::open(width, height, fps, &[Tier::Hardware, Tier::Software])
+        let bitrate = default_bitrate_bps(width, height, fps);
+        Self::new_with_bitrate(width, height, fps, bitrate)
     }
 
-    fn open(width: u32, height: u32, fps: u32, tiers: &[Tier]) -> Result<Self> {
+    /// Open the Media Foundation H.264 encoder with an explicit target bitrate in bps.
+    pub fn new_with_bitrate(width: u32, height: u32, fps: u32, bitrate_bps: u32) -> Result<Self> {
+        let bitrate = bitrate_bps.clamp(500_000, 50_000_000);
+        Self::open(width, height, fps, bitrate, &[Tier::Hardware, Tier::Software])
+    }
+
+    /// Dynamically adjust the encoder target bitrate without restarting the MFT.
+    /// Returns `true` if the encoder accepted the updated bitrate.
+    pub fn set_bitrate_bps(&mut self, bitrate_bps: u32) -> bool {
+        let target = bitrate_bps.clamp(500_000, 50_000_000);
+        let delta = target.abs_diff(self.bitrate_bps);
+        if delta < (self.bitrate_bps / 20).max(50_000) {
+            return true;
+        }
+        let Some(codec) = &self.mft.codec else {
+            return false;
+        };
+        let ok = unsafe {
+            codec
+                .SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(target))
+                .is_ok()
+        };
+        if ok {
+            self.bitrate_bps = target;
+            tracing::trace!(target_bps = target, "updated Media Foundation H.264 bitrate");
+        }
+        ok
+    }
+
+    pub fn bitrate_bps(&self) -> u32 {
+        self.bitrate_bps
+    }
+
+    fn open(width: u32, height: u32, fps: u32, bitrate: u32, tiers: &[Tier]) -> Result<Self> {
         ensure!(
             width.is_multiple_of(2) && height.is_multiple_of(2) && width > 0 && height > 0,
             "H.264 requires positive even dimensions"
@@ -113,19 +148,21 @@ impl MfH264Encoder {
         let runtime = Runtime::start()?;
         let mut failure = None;
         for &tier in tiers {
-            match EncoderMft::find(tier, width, height, fps) {
+            match EncoderMft::find(tier, width, height, fps, bitrate) {
                 Ok(mft) => {
                     tracing::debug!(
                         ?tier,
                         width,
                         height,
                         fps,
+                        bitrate,
                         "opened Media Foundation H.264 encoder"
                     );
                     return Ok(Self {
                         mft,
                         dimensions: (width, height),
                         fps,
+                        bitrate_bps: bitrate,
                         nv12: vec![0; len as usize],
                         started: Instant::now(),
                         previous_time: None,
@@ -172,7 +209,7 @@ impl MfH264Encoder {
 
     fn restart(&mut self, tier: Tier) -> Result<()> {
         let (width, height) = self.dimensions;
-        let replacement = EncoderMft::find(tier, width, height, self.fps)?;
+        let replacement = EncoderMft::find(tier, width, height, self.fps, self.bitrate_bps)?;
         self.mft = replacement;
         self.previous_time = None;
         Ok(())
@@ -234,10 +271,10 @@ impl MfH264Encoder {
 }
 
 impl EncoderMft {
-    fn find(tier: Tier, width: u32, height: u32, fps: u32) -> Result<Self> {
+    fn find(tier: Tier, width: u32, height: u32, fps: u32, bitrate: u32) -> Result<Self> {
         let mut failure = None;
         for device in enumerate_encoders(tier)? {
-            match Self::open(device, tier, width, height, fps) {
+            match Self::open(device, tier, width, height, fps, bitrate) {
                 Ok(mft) => return Ok(mft),
                 Err(error) => failure = Some(error),
             }
@@ -246,7 +283,14 @@ impl EncoderMft {
             .unwrap_or_else(|| anyhow::anyhow!("no {tier:?} Media Foundation H.264 encoder found")))
     }
 
-    fn open(device: IMFActivate, tier: Tier, width: u32, height: u32, fps: u32) -> Result<Self> {
+    fn open(
+        device: IMFActivate,
+        tier: Tier,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate: u32,
+    ) -> Result<Self> {
         let activation = ActivatedMft(device);
         let transform: IMFTransform = unsafe { activation.0.ActivateObject()? };
         let events = match unsafe { transform.GetAttributes() } {
@@ -284,8 +328,7 @@ impl EncoderMft {
                 return Err(error.into());
             }
         }
-        let bitrate = (u64::from(width) * u64::from(height) * u64::from(fps) / 24)
-            .clamp(1_000_000, 40_000_000) as u32;
+        let bitrate = bitrate.clamp(500_000, 50_000_000);
         let output = media_type(width, height, fps, true)?;
         let input = media_type(width, height, fps, false)?;
         let mut input_info = MFT_INPUT_STREAM_INFO::default();
@@ -570,6 +613,11 @@ impl Drop for BufferMapping<'_> {
     }
 }
 
+fn default_bitrate_bps(width: u32, height: u32, fps: u32) -> u32 {
+    (u64::from(width) * u64::from(height) * u64::from(fps) / 24)
+        .clamp(1_000_000, 40_000_000) as u32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -616,7 +664,13 @@ mod tests {
     #[test]
     fn microsoft_software_encoder_produces_1080p_idr_and_delta() -> Result<()> {
         for fps in [60, 120] {
-            let mut encoder = MfH264Encoder::open(1920, 1080, fps, &[Tier::Software])?;
+            let mut encoder = MfH264Encoder::open(
+                1920,
+                1080,
+                fps,
+                default_bitrate_bps(1920, 1080, fps),
+                &[Tier::Software],
+            )?;
             verify_annex_b(&mut encoder)?;
             assert_eq!(encoder.mft.tier, Tier::Software);
         }
@@ -624,8 +678,27 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_bitrate_adjustment_keeps_encoding_without_restart() -> Result<()> {
+        let mut encoder = MfH264Encoder::open(1280, 720, 60, 4_000_000, &[Tier::Software])?;
+        assert_eq!(encoder.bitrate_bps(), 4_000_000);
+        let stride = 1280 * 4;
+        let bgra = vec![96u8; stride * 720];
+        assert!(encoder.encode(&bgra, stride, true)?.keyframe);
+        let _ = encoder.set_bitrate_bps(2_000_000);
+        let delta = encoder.encode(&bgra, stride, false)?;
+        assert!(!delta.keyframe);
+        Ok(())
+    }
+
+    #[test]
     fn hardware_encoder_produces_1080p_idr_and_delta_when_present() -> Result<()> {
-        let mut encoder = match MfH264Encoder::open(1920, 1080, 60, &[Tier::Hardware]) {
+        let mut encoder = match MfH264Encoder::open(
+            1920,
+            1080,
+            60,
+            default_bitrate_bps(1920, 1080, 60),
+            &[Tier::Hardware],
+        ) {
             Ok(encoder) => encoder,
             Err(error) => {
                 eprintln!("1080p hardware encoder unavailable: {error:#}");
@@ -640,7 +713,13 @@ mod tests {
     #[test]
     #[ignore = "requires a Media Foundation hardware H.264 encoder supporting UHD 120 fps"]
     fn hardware_encoder_produces_uhd_idr_and_delta() -> Result<()> {
-        let mut encoder = MfH264Encoder::open(3840, 2160, 120, &[Tier::Hardware])?;
+        let mut encoder = MfH264Encoder::open(
+            3840,
+            2160,
+            120,
+            default_bitrate_bps(3840, 2160, 120),
+            &[Tier::Hardware],
+        )?;
         verify_annex_b(&mut encoder)?;
         assert_eq!(encoder.mft.tier, Tier::Hardware);
         Ok(())

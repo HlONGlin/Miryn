@@ -47,8 +47,24 @@ pub struct AppState {
 }
 
 pub fn build_router(state: AppState) -> Router {
-    Router::new()
-        .route("/api/v1/node", get(node_info))
+    router(state, None)
+}
+
+pub fn build_router_with_relay(
+    state: AppState,
+    relay: crate::quic_relay::QuicRelayServer,
+) -> Router {
+    router(state, Some(relay))
+}
+
+fn router(state: AppState, relay: Option<crate::quic_relay::QuicRelayServer>) -> Router {
+    let mut api = Router::new();
+    if let Some(relay) = relay {
+        api = api.route("/api/v1/relay/stats", get(move || async move {
+            Json(json!({"forwarded_bytes": relay.forwarded_bytes(), "active_relays": relay.active_relays()}))
+        }));
+    }
+    api.route("/api/v1/node", get(node_info))
         .route("/api/v1/devices/register", post(register))
         .route("/api/v1/devices/heartbeat", post(heartbeat))
         .route("/api/v1/devices", get(list_devices))
@@ -65,6 +81,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/bridge/easytier/pending/{id}", get(bridge::pending))
         .route_layer(middleware::from_fn_with_state(state.clone(), authorize))
         .route("/health", get(health))
+        .route("/ready", get(ready))
         .layer(CorsLayer::permissive())
         .with_state(state)
 }
@@ -115,6 +132,23 @@ async fn authorize(State(state): State<AppState>, mut request: Request, next: Ne
         [(header::WWW_AUTHENTICATE, "Bearer")],
     )
         .into_response()
+}
+
+async fn ready(State(state): State<AppState>) -> Response {
+    readiness(&state.db).await
+}
+
+pub(crate) async fn readiness(db: &Database) -> Response {
+    let ok = matches!(
+        time::timeout(Duration::from_secs(2), db.check_ready()).await,
+        Ok(Ok(()))
+    );
+    let status = if ok {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (status, Json(json!({ "ok": ok }))).into_response()
 }
 
 async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {

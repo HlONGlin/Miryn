@@ -1,3 +1,4 @@
+import { ChevronDown, ChevronUp } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { bridge, errorText, isAndroid, isNative, type Device, type RemoteDisplay, type Telemetry } from '../lib/tauriBridge';
 import { useMobileDesktopInput, type TouchMode } from '../lib/useMobileDesktopInput';
@@ -26,7 +27,7 @@ function EditorCode({ windows }: { windows: boolean }) {
 
 export function RemoteDesktopView({ device, telemetry: initialTelemetry, viewOnly = false }: { device: Device; telemetry: Telemetry; viewOnly?: boolean }) {
   const { rdOpts: opts, toggleDesktopOption, disconnect, notify, keyboardLocked, optionsPending } = useMirynStore();
-  const [frameStats, setFrameStats] = useState<{ telemetry: Telemetry; decodeMs: number }>();
+  const [frameStats, setFrameStats] = useState<{ telemetry: Telemetry; decodeMs: number; drawMs: number; drawnFps: number }>();
   const [foreground, setForeground] = useState(!document.hidden);
   const [touchMode, setTouchMode] = useState<TouchMode>('trackpad');
   const [localReadOnly, setLocalReadOnly] = useState(false);
@@ -40,7 +41,24 @@ export function RemoteDesktopView({ device, telemetry: initialTelemetry, viewOnl
   const [micOn, setMicOn] = useState(false);
   const [superRes, setSuperRes] = useState('native');
   const [targetFps, setTargetFps] = useState(120);
+  const [preferH264, setPreferH264] = useState(supportsWebCodecsH264);
+  const lastPreference = useRef('');
   const [wirelessDisplay, setWirelessDisplay] = useState<RemoteDisplay | null>(null);
+  const [toolbarCollapsed, setToolbarCollapsed] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('miryn.rd.toolbarCollapsed') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const setToolbarCollapsedPersisted = useCallback((collapsed: boolean) => {
+    setToolbarCollapsed(collapsed);
+    try {
+      window.localStorage.setItem('miryn.rd.toolbarCollapsed', collapsed ? '1' : '0');
+    } catch {
+      // Ignore storage quota or privacy-mode errors.
+    }
+  }, []);
   const remote = isNative && device.source !== 'local' && device.source !== 'sample';
   const unlock = useCallback(() => useMirynStore.setState({ keyboardLocked: false }), []);
   const input = useRemoteInput(device.id, remote && !inputBlocked, keyboardLocked && !inputBlocked, unlock);
@@ -48,6 +66,7 @@ export function RemoteDesktopView({ device, telemetry: initialTelemetry, viewOnl
   const canvas = useRef<HTMLCanvasElement>(null);
   const telemetry = frameStats?.telemetry ?? initialTelemetry;
   const decodeMs = frameStats?.decodeMs ?? 0;
+  const drawMs = frameStats?.drawMs ?? 0;
   const fileName = device.osType === 'windows' ? 'capture_dxgi.rs' : 'capture_pipewire.rs';
 
   useEffect(() => {
@@ -56,6 +75,19 @@ export function RemoteDesktopView({ device, telemetry: initialTelemetry, viewOnl
     document.addEventListener('visibilitychange', update);
     return () => document.removeEventListener('visibilitychange', update);
   }, []);
+
+  useEffect(() => {
+    if (!remote) return;
+    const preference = JSON.stringify([device.id, preferH264, targetFps]);
+    if (lastPreference.current === preference) return;
+    lastPreference.current = preference;
+    void bridge.setDesktopCodec(device.id, preferH264, targetFps).catch((error) => {
+      if (lastPreference.current === preference) {
+        lastPreference.current = '';
+        notify(errorText(error));
+      }
+    });
+  }, [device.id, remote, preferH264, targetFps, notify]);
 
   useEffect(() => {
     const target = canvas.current;
@@ -73,13 +105,23 @@ export function RemoteDesktopView({ device, telemetry: initialTelemetry, viewOnl
     let latest: Telemetry | undefined;
     let lastStats = -Infinity;
     let lastError: string | undefined;
+    const draws: number[] = [];
+    const drawnFps = (now: number) => {
+      while (draws.length && draws[0] <= now - 1000) draws.shift();
+      return draws.length;
+    };
 
     const renderer = new CanvasVideoRenderer(target, context, {
-      onDecoded: (decodeMs) => {
+      onFallback: () => {
+        if (active && remote) setPreferH264(false);
+      },
+      onDecoded: (decodeMs, _width, _height, drawMs) => {
         const now = performance.now();
+        draws.push(now);
+        drawnFps(now);
         if (latest && now - lastStats >= 200) {
           lastStats = now;
-          setFrameStats({ telemetry: latest, decodeMs });
+          setFrameStats({ telemetry: latest, decodeMs, drawMs, drawnFps: draws.length });
         }
       },
       onNeedKeyframe: () => {
@@ -91,10 +133,6 @@ export function RemoteDesktopView({ device, telemetry: initialTelemetry, viewOnl
       },
     });
 
-    if (remote) {
-      void bridge.setDesktopCodec(device.id, supportsWebCodecsH264(), targetFps).catch(() => {});
-    }
-
     void bridge.subscribeDesktopFrames(device.id, (buffer) => {
       if (active) renderer.pushFrame(buffer);
     }).then((stop) => {
@@ -103,13 +141,15 @@ export function RemoteDesktopView({ device, telemetry: initialTelemetry, viewOnl
       if (isAndroid && remote) void bridge.requestDesktopKeyframe(device.id).catch(() => {});
     }).catch((error) => { if (active) notify(errorText(error)); });
 
-    void bridge.frameReady(({ deviceId, value }) => {
+    void bridge.frameReady(({ sessionId, deviceId, value }) => {
+      if (sessionId !== useMirynStore.getState().activeSession?.sessionId) return;
       if (active && deviceId === device.id) {
         latest = value;
         const now = performance.now();
         if (now - lastStats >= 250) {
           lastStats = now;
-          setFrameStats((prev) => ({ telemetry: value, decodeMs: prev?.decodeMs ?? 0 }));
+          const fps = drawnFps(now);
+          setFrameStats((prev) => ({ telemetry: value, decodeMs: prev?.decodeMs ?? 0, drawMs: prev?.drawMs ?? 0, drawnFps: fps }));
         }
       }
     }).then((stop) => {
@@ -123,7 +163,7 @@ export function RemoteDesktopView({ device, telemetry: initialTelemetry, viewOnl
       disposeTelemetry?.();
       renderer.dispose();
     };
-  }, [device.id, opts.privacy, notify, remote, targetFps, foreground]);
+  }, [device.id, opts.privacy, notify, remote, foreground]);
 
   useEffect(() => {
     const target = canvas.current;
@@ -139,7 +179,8 @@ export function RemoteDesktopView({ device, telemetry: initialTelemetry, viewOnl
     let active = true;
     let dispose: (() => void) | undefined;
     let sawEvent = false;
-    void bridge.remoteDisplays(({ deviceId, value }) => {
+    void bridge.remoteDisplays(({ sessionId, deviceId, value }) => {
+      if (sessionId !== useMirynStore.getState().activeSession?.sessionId) return;
       if (!active || deviceId !== device.id) return;
       sawEvent = true;
       setDisplays(value);
@@ -178,7 +219,8 @@ export function RemoteDesktopView({ device, telemetry: initialTelemetry, viewOnl
       }
     }
 
-    void bridge.remoteClipboard(({ deviceId, value }) => {
+    void bridge.remoteClipboard(({ sessionId, deviceId, value }) => {
+      if (sessionId !== useMirynStore.getState().activeSession?.sessionId) return;
       if (!active || deviceId !== device.id) return;
       const incoming = ++revision;
       received = received.then(async () => {
@@ -266,7 +308,6 @@ export function RemoteDesktopView({ device, telemetry: initialTelemetry, viewOnl
 
   function changeFps(fps: number) {
     setTargetFps(fps);
-    void bridge.setDesktopCodec(device.id, supportsWebCodecsH264(), fps).catch((error) => notify(errorText(error)));
   }
 
   const controls = {
@@ -279,15 +320,21 @@ export function RemoteDesktopView({ device, telemetry: initialTelemetry, viewOnl
   return (
     <section className="view flush active" id="view-desktop">
         <div className="rd-stage" data-zoom={zoom} data-live={isNative}>
-          <div className="rd-controls">
-            {!isAndroid && <div className="rd-capsule-wrap">
+          <div className="rd-controls" data-collapsed={toolbarCollapsed}>
+            {!isAndroid && <>
+              <div
+                className={toolbarCollapsed ? "rd-capsule-wrap collapsed" : "rd-capsule-wrap"}
+                aria-hidden={toolbarCollapsed}
+                ref={(el) => { if (el) el.inert = toolbarCollapsed; }}
+              >
+                <div className="rd-capsule-inner">
             <div className="rd-capsule">
               <div className="rd-meta">
                 <span className="dot online"></span>
                 <span id="rd-device-name">{device.name}</span>
                 {(viewOnly || localReadOnly) && <span className="rd-viewonly-badge">只读</span>}
                 {telemetry.route && <span className="mono">{telemetry.route}</span>}
-                <span className="mono" style={{"color":"#10B981","fontSize":"11px"}} id="rd-live-stat">{Math.round(telemetry.fps)} FPS · {(telemetry.latency.total_ms + (remote ? decodeMs : 0)).toFixed(1)}ms</span>
+                <span className="mono" style={{"color":"#10B981","fontSize":"11px"}} id="rd-live-stat">{Math.round(telemetry.fps)} FPS · {(telemetry.latency.total_ms + (remote ? decodeMs + drawMs : 0)).toFixed(1)}ms</span>
               </div>
 
               <button type="button" className={opts.sharp444 ? "rd-pill-btn active" : "rd-pill-btn"} id="rd-toggle-444" disabled={optionsPending} aria-pressed={opts.sharp444} onClick={() => void toggleDesktopOption("sharp444")}>4:4:4 锐利</button>
@@ -339,8 +386,37 @@ export function RemoteDesktopView({ device, telemetry: initialTelemetry, viewOnl
               {isNative && !isAndroid && <button type="button" className="rd-pill-btn" onClick={() => void bridge.openPipWindow(device.id).catch((err) => notify(errorText(err)))}>小窗</button>}
               <button type="button" className={opts.file ? "rd-pill-btn active" : "rd-pill-btn"} id="rd-toggle-file" aria-pressed={opts.file} onClick={() => void toggleDesktopOption("file")}>文件快传</button>
               <button type="button" className="rd-disconnect" id="rd-disconnect-btn" onClick={() => void disconnect()}>断开</button>
+              <button
+                type="button"
+                className="rd-pill-btn rd-collapse-btn"
+                id="rd-collapse-toolbar"
+                aria-expanded={!toolbarCollapsed}
+                aria-label="收起顶部面板"
+                title="收起顶部面板"
+                onClick={() => setToolbarCollapsedPersisted(true)}
+              >
+                <ChevronUp size={13} />
+                <span>收起</span>
+              </button>
             </div>
-          </div>}
+                </div>
+          </div>
+              <button
+                type="button"
+                className={toolbarCollapsed ? "rd-capsule-handle show" : "rd-capsule-handle"}
+                id="rd-expand-toolbar"
+                aria-expanded={!toolbarCollapsed}
+                aria-label="展开顶部面板"
+                title="展开顶部面板"
+                tabIndex={toolbarCollapsed ? 0 : -1}
+                onClick={() => setToolbarCollapsedPersisted(false)}
+              >
+                <span className="dot online"></span>
+                <span className="rd-handle-name">{device.name}</span>
+                <span className="mono rd-handle-stat">{Math.round(telemetry.fps)} FPS</span>
+                <ChevronDown size={13} />
+              </button>
+            </>}
 
           <div className={opts.privacy ? "privacy-alert show" : "privacy-alert"} id="rd-privacy-alert">
             隐私黑屏已生效 · 视频输出已遮蔽
@@ -407,10 +483,12 @@ export function RemoteDesktopView({ device, telemetry: initialTelemetry, viewOnl
                   隐藏 ×
                 </button>
               </div>
+              <div className="hud-line"><span className="hud-k">到达 / 绘制</span><span>{Math.round(telemetry.fps)} / {frameStats?.drawnFps ?? 0} FPS</span></div>
+              <div className="hud-line"><span className="hud-k">绘制提交</span><span>{ms(drawMs)}</span></div>
               <div className="hud-line"><span className="hud-k">采集</span><span>{ms(telemetry.latency.capture_ms)}</span></div>
               <div className="hud-line"><span className="hud-k">编码</span><span>{ms(telemetry.latency.encode_ms)}</span></div>
               <div className="hud-line"><span className="hud-k">网络</span><span style={{"color":"#10B981"}} id="hud-net">{ms(telemetry.latency.network_ms)}</span></div>
-              <div className="hud-line"><span className="hud-k">解码</span><span>{ms(remote ? decodeMs : telemetry.latency.decode_ms)}</span></div>
+              <div className="hud-line"><span className="hud-k">排队与解码</span><span>{ms(remote ? decodeMs : telemetry.latency.decode_ms)}</span></div>
               <div style={{"height":"1px","background":"rgba(255,255,255,0.08)","margin":"2px 0"}}></div>
               <div className="hud-line"><span className="hud-k">编码器</span><span>{telemetry.codec}</span></div>
               <div className="hud-line"><span className="hud-k">色彩采样</span><span id="hud-chroma">{telemetry.chroma}</span></div>
@@ -418,7 +496,7 @@ export function RemoteDesktopView({ device, telemetry: initialTelemetry, viewOnl
             </div>
           </div>
           {isAndroid ? <MobileDesktopControls {...controls} name={device.name} fps={telemetry.fps}
-            latency={telemetry.latency.total_ms + (remote ? decodeMs : 0)} scale={touch.viewport.scale}
+            latency={telemetry.latency.total_ms + (remote ? decodeMs + drawMs : 0)} scale={touch.viewport.scale}
             remote={remote} androidPeer={/^android\b/i.test(device.os)} actualSize={zoom === 'actual'}
             toggleActualSize={() => { touch.resetZoom(); void changeZoom(zoom === 'actual' ? 'fit' : 'actual'); }}
             targetFps={targetFps} setTargetFps={changeFps} resolution={superRes} setResolution={(preset) => void changeSuperResolution(preset)}

@@ -23,7 +23,7 @@ export default function App() {
   const params = new URLSearchParams(window.location.search);
   const isPip = params.get('pip') === '1';
   const pipDeviceId = params.get('deviceId') ?? '';
-  const { theme, chrome, activeView, activeSession, telemetry, lockState } = useMirynStore();
+  const { theme, chrome, activeView, activeSession, telemetry, lockState, retryDesktop, sessionPending, bridgePrompt, openBridge } = useMirynStore();
 
   useLayoutEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -52,7 +52,7 @@ export default function App() {
       void refresh().finally(() => { refreshing = false; });
     }, 5_000) : undefined;
     function shortcuts(event: KeyboardEvent) {
-      if (event.isComposing) return;
+      if (event.isComposing || useMirynStore.getState().lockState.locked) return;
       const { cmdOpen, rdOpts, activeView, keyboardLocked, bridgePrompt } = useMirynStore.getState();
       if (bridgePrompt || document.querySelector('.incoming-approval[open]')) return;
       if (activeView === 'desktop' && keyboardLocked) return;
@@ -85,7 +85,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!isNative) return;
+    if (!isNative || lockState.locked) return;
     let active = true;
     let dispose: (() => void) | undefined;
     async function receive() {
@@ -101,16 +101,13 @@ export default function App() {
       return receive();
     }).catch(handleError);
     return () => { active = false; dispose?.(); };
-  }, []);
+  }, [lockState.locked]);
   useEffect(() => {
     if (!isNative) return;
     let active = true;
     let dispose: (() => void) | undefined;
-    void bridge.desktopEnded(({ deviceId, value }) => {
-      const { activeSession, disconnect, sessionPending } = useMirynStore.getState();
-      if (active && !sessionPending && activeSession?.type === 'desktop' && activeSession.device.id === deviceId) {
-        void disconnect(`桌面连接已结束 · ${value}`);
-      }
+    void bridge.desktopEnded(({ sessionId, value }) => {
+      if (active) useMirynStore.getState().desktopEnded(sessionId, `桌面连接已结束 · ${value}`);
     }).then((stop) => {
       if (active) dispose = stop;
       else stop();
@@ -119,17 +116,23 @@ export default function App() {
   }, []);
 
   return <>
-    <div className="app-shell" data-android={isAndroid}>
+    <div className="app-shell" data-android={isAndroid} ref={(el) => { if (el) el.inert = lockState.locked; }} style={lockState.locked ? { visibility: 'hidden' } : undefined}>
       {!isAndroid && <Sidebar />}
       <main className="main-pane">
         {isAndroid ? <MobileHeader /> : <Header />}
         {isAndroid && activeView === 'quick' && <MobileQuickView />}
         {isAndroid && activeView === 'host' && <MobileHostView />}
+        {retryDesktop && !sessionPending && !activeSession && !lockState.locked && !bridgePrompt &&
+          <div role="status" className="cmd-head">
+            <span>与 {retryDesktop.device?.name} 的桌面连接已断开</span>
+            <button className="btn btn-primary" onClick={() => openBridge(retryDesktop)}>重新连接</button>
+            <button className="btn" onClick={() => useMirynStore.setState({ retryDesktop: null })}>关闭</button>
+          </div>}
         {activeView === 'devices' && <DevicesView />}
         {activeView === 'nodes' && <NodesDeployView />}
         {activeView === 'settings' && <SettingsView />}
         {!lockState.locked && activeSession?.type === 'desktop' && activeView === 'desktop' && telemetry &&
-          <RemoteDesktopView key={activeSession.device.id} device={activeSession.device} telemetry={telemetry} viewOnly={!!activeSession.viewOnly} />}
+          <RemoteDesktopView key={activeSession.sessionId} device={activeSession.device} telemetry={telemetry} viewOnly={!!activeSession.viewOnly} />}
         {activeSession?.type === 'ssh' && <Suspense>
           <SshTerminalView session={activeSession} visible={activeView === 'ssh'} />
         </Suspense>}
@@ -141,11 +144,13 @@ export default function App() {
         <button aria-current={activeView === 'settings' ? 'page' : undefined} onClick={() => useMirynStore.getState().navigate('settings')}><Settings size={18} />设置</button>
       </nav>}
     </div>
-    <BridgeConnectModal />
-    <CommandPalette />
-    <NetworkDrawer />
+    {!lockState.locked && <>
+      <BridgeConnectModal />
+      <CommandPalette />
+      <NetworkDrawer />
+    </>}
     <IncomingApprovalModal />
     <AppLockOverlay />
-    <Toast />
+    {!lockState.locked && <Toast />}
   </>;
 }

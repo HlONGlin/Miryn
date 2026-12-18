@@ -10,7 +10,7 @@ use miryn_proto::AuthSigner;
 use miryn_server::{
     config::ServerConfig,
     db::Database,
-    http_api::{build_router, AppState},
+    http_api::{build_router_with_relay, AppState},
     quic_relay::QuicRelayServer,
 };
 use tokio::{net::TcpListener, signal, time};
@@ -29,6 +29,7 @@ async fn main() -> Result<()> {
 
     let started_at = Instant::now();
     let config = ServerConfig::from_env()?;
+    let cleanup = RelayCleanup::from_env()?;
     let db = Database::connect(&config.db_url)
         .await
         .context("could not initialize SQLite")?;
@@ -41,18 +42,21 @@ async fn main() -> Result<()> {
         .context("could not bind HTTP listener")?;
     tracing::info!(http_addr = %listener.local_addr()?, quic_addr = %relay.local_addr()?, "Miryn server listening");
 
-    let router = build_router(AppState {
-        config,
-        db: db.clone(),
-        signer,
-        active_relays: relay.active_relays_counter(),
-        started_at,
-        pending_relays: Default::default(),
-        relay_notifiers: Default::default(),
-        cert_fingerprints: Default::default(),
-        bridge: Default::default(),
-    });
-    let sweeper = tokio::spawn(sweep_devices(db));
+    let router = build_router_with_relay(
+        AppState {
+            config,
+            db: db.clone(),
+            signer,
+            active_relays: relay.active_relays_counter(),
+            started_at,
+            pending_relays: Default::default(),
+            relay_notifiers: Default::default(),
+            cert_fingerprints: Default::default(),
+            bridge: Default::default(),
+        },
+        relay.clone(),
+    );
+    let sweeper = tokio::spawn(sweep_devices(db, cleanup));
     let shutdown_relay = relay.clone();
     let result = tokio::try_join!(relay.run(), async {
         axum::serve(
@@ -71,7 +75,38 @@ async fn main() -> Result<()> {
     result.map(|_| ())
 }
 
-async fn sweep_devices(db: Database) {
+struct RelayCleanup {
+    retention: chrono::TimeDelta,
+    batch: u32,
+}
+
+impl RelayCleanup {
+    // Existing deployments keep their records until an operator selects a retention window.
+    fn from_env() -> Result<Option<Self>> {
+        let read = |key: &str, default: u32| -> Result<u32> {
+            match std::env::var(key) {
+                Ok(value) => value.parse().with_context(|| format!("invalid {key}")),
+                Err(std::env::VarError::NotPresent) => Ok(default),
+                Err(err) => Err(err.into()),
+            }
+        };
+        let days = read("MIRYN_RELAY_RETENTION_DAYS", 0)?;
+        if days == 0 {
+            return Ok(None);
+        }
+        let batch = read("MIRYN_RELAY_CLEANUP_BATCH", 500)?;
+        anyhow::ensure!(
+            days <= 36500 && (1..=10000).contains(&batch),
+            "invalid relay retention or cleanup batch"
+        );
+        Ok(Some(Self {
+            retention: chrono::TimeDelta::days(days.into()),
+            batch,
+        }))
+    }
+}
+
+async fn sweep_devices(db: Database, cleanup: Option<RelayCleanup>) {
     let mut interval = time::interval_at(
         time::Instant::now() + DEVICE_SWEEP_INTERVAL,
         DEVICE_SWEEP_INTERVAL,
@@ -81,6 +116,14 @@ async fn sweep_devices(db: Database) {
         interval.tick().await;
         if let Err(error) = db.mark_stale_devices_offline(DEVICE_TIMEOUT_SECS).await {
             tracing::warn!(%error, "could not update offline devices");
+        }
+        if let Some(policy) = &cleanup {
+            let cutoff = chrono::Utc::now() - policy.retention;
+            match db.prune_relay_sessions(cutoff, policy.batch).await {
+                Ok(0) => {}
+                Ok(rows) => tracing::debug!(rows, "pruned expired relay records"),
+                Err(error) => tracing::warn!(%error, "relay cleanup failed"),
+            }
         }
     }
 }

@@ -66,6 +66,9 @@ pub fn install(app: &App) -> tauri::Result<()> {
 }
 
 pub(crate) fn restore(app: &AppHandle) {
+    if miryn_media::desktop_state::is_desktop_locked() {
+        return;
+    }
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();

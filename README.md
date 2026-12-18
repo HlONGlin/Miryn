@@ -4,7 +4,7 @@
 
 <br />
 
-[![Version](https://img.shields.io/badge/version-v1.1.1-0EA5E9?style=flat-square&logo=rust&logoColor=white)](https://github.com/HlONGlin/Miryn/releases)
+[![Version](https://img.shields.io/badge/version-v1.2.0-0EA5E9?style=flat-square&logo=rust&logoColor=white)](https://github.com/HlONGlin/Miryn/releases)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20Android-6366F1?style=flat-square)](#全平台能力矩阵)
 [![Transport](https://img.shields.io/badge/transport-QUIC%20TLS%201.3-10B981?style=flat-square)](#智能多链路与外部组网协同)
 [![Zero Plugins](https://img.shields.io/badge/plugins-Zero%20External%20Dependencies-F472B6?style=flat-square)](#核心引擎一览)
@@ -100,7 +100,7 @@
 Miryn 是基于 **Rust + Tauri v2 + QUIC 多流复用** 构建的新一代远程桌面与跨端协作平台。它不需要安装任何第三方插件或虚拟网卡驱动，单文件即可运行，并在网络选路、高刷画质、移动端双向互控与安全隔离上做了深度工程化设计：
 
 - **真正零驱动、零外挂**：桌面端单便携可执行文件开箱即用，Windows 子进程全链路静默无黑框，支持开机静默自启驻留托盘与一键检查更新。
-- **6 路径智能自愈选路**：自动记忆每台设备最多 6 条历史可达路径；局域网自动发现 1ms 优先直连，换网后自动无缝切换至 Tailscale / ZeroTier 虚拟直连、免服房间或自建中继。
+- **6 路径智能自愈选路**：自动记忆每台设备最多 6 条历史可达路径；局域网、Mesh、IPv6 与公网候选并行错峰竞速直连，换网后自动无缝切换至 Tailscale / ZeroTier 虚拟直连、免服房间或自建中继。
 - **不仅手机控电脑，电脑也能反控手机**：Android 端兼具沉浸全屏远控（触控板/直触、0.5×–4× 双指缩放、粘滞 PC 快捷键）与免 Root 被控（`MediaProjection` 录屏 + 无障碍触控注入）。
 - **阅后即焚临时打洞**：除了可重启自动恢复的固定免服房间与固定 `iroh` 节点，还提供「随机打洞」模式——本次身份不落盘、会话结束即销毁，适合临时远程协助。
 
@@ -152,10 +152,12 @@ Miryn 是基于 **Rust + Tauri v2 + QUIC 多流复用** 构建的新一代远程
 
 <img src="docs/images/readme/engine-hud.svg" alt="Miryn 核心媒体、虚拟屏、开发者工具箱与零信任安全引擎" width="100%" />
 
-- **高刷与锐利文字**：Windows DXGI 1ms 高精度事件驱动采集，最高 **120 FPS** + **YUV 4:4:4 锐利色彩**，支持多显示器无缝切换与硬件编解码失败 100ms 静默回落。
-- **超级屏 VDD 与无线副屏**：支持物理分辨率 / 1080P / 2K / 4K / 5K 超宽及自适应虚拟屏，另提供隐私黑屏、远端声音/麦克风透传、剪贴板同步与桌面 PiP 悬浮小窗。
+- **高刷、动态码率与锐利文字**：Windows DXGI 1ms 高精度事件驱动采集，最高 **120 FPS** + **4:4:4 锐利模式** + **2×2 双线性缩放**；支持 H.264 运行期动态码率控制（AIMD 拥塞自适应）、WebCodecs 过载关键帧自愈与解码失败自动回退 JPEG，并配备可收起至顶边的悬浮控制面板与精准分层性能 HUD。
+- **低带宽音频与多文件队列**：内置音频静音抑制（DTX，空闲 0 流量发包）；桌面端支持多选与批量拖放文件队列（逐项进度、在途取消、失败重试、锁屏自动清空）。
+- **超级屏 VDD 与无线副屏**：支持物理分辨率 / 1080P / 2K / 4K / 5K 超宽及自适应虚拟屏，另提供隐私黑屏、远端声音/麦克风透传、原生 Win32 剪贴板同步（零子进程黑框）与桌面 PiP 悬浮小窗。
 - **内置开发者工具箱**：无需安装额外客户端，复用同一加密隧道即可使用 **内置 SSH/PTY 终端**、**TCP 端口转发**、**本地 SOCKS5 代理** 与自定义宏键盘。
-- **零信任安全与日常运维**：首次连接核对持久 TLS 证书指纹，支持固定/临时密码、弹窗审批、只读观看、**Argon2id PIN 锁屏**、**开机静默自启** 与 **版本更新检查**。
+- **系统锁屏联动与零信任安全**：首次连接核对持久 TLS 证书指纹，支持固定/临时密码、弹窗审批、只读观看、**被控端细粒度能力策略（`MIRYN_ALLOW_*`）** 与 **Argon2id PIN 锁屏**；深度联动 Windows 系统锁屏（`Win+L` 即时切黑屏占位、拦截输入/音频/剪贴板、撤销待审批且不唤起主窗，系统解锁不解除应用 PIN 锁）。
+- **生产级自建中继观测**：自建节点提供 `/health` 存活与 `/ready` 数据库就绪探针、鉴权流量统计 `/api/v1/relay/stats`、过期中继记录自动分批清理及可选持久中继 TLS 证书。
 
 ---
 

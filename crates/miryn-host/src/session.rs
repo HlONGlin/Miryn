@@ -2,8 +2,11 @@ use std::{
     collections::HashMap,
     net::{Ipv6Addr, SocketAddr, UdpSocket},
     path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
+    sync::{
+        atomic::{AtomicU16, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
 };
 
 use anyhow::{bail, ensure, Context, Result};
@@ -35,7 +38,10 @@ use crate::{
     },
     capture::{Capture, CaptureVideo, DisplayRegion},
     clipboard::{read_for_capture, write_for_capture, MAX_CLIPBOARD_BYTES},
-    config::{mesh_endpoints_from_env, with_api_token, CaptureConfig, HostConfig, MeshEndpoints},
+    config::{
+        mesh_endpoints_from_env, with_api_token, CaptureConfig, HostCapabilities, HostConfig,
+        MeshEndpoints,
+    },
     connection::connect_relay,
     easytier_bridge::{bridge_binary, EphemeralEasyTierGuard, EphemeralMeshInvite},
     file::{receive_file, serve_download, serve_list},
@@ -67,6 +73,7 @@ pub struct Host {
     mesh_endpoints: Arc<RwLock<MeshEndpoints>>,
     mesh_sessions: Arc<Mutex<HashMap<Uuid, oneshot::Sender<()>>>>,
     recv_dir: Arc<RwLock<PathBuf>>,
+    capabilities: Arc<RwLock<HostCapabilities>>,
 }
 
 fn bind_direct_socket(addr: SocketAddr) -> std::io::Result<UdpSocket> {
@@ -125,11 +132,20 @@ impl Host {
             mesh_endpoints: Arc::new(RwLock::new(mesh_endpoints_from_env())),
             mesh_sessions: Arc::default(),
             recv_dir,
+            capabilities: Arc::new(RwLock::new(HostCapabilities::from_env())),
         })
     }
 
     pub fn auth_state(&self) -> Arc<RwLock<HostAuthState>> {
         self.auth.clone()
+    }
+
+    pub async fn set_capabilities(&self, capabilities: HostCapabilities) {
+        *self.capabilities.write().await = capabilities;
+    }
+
+    pub async fn capabilities(&self) -> HostCapabilities {
+        *self.capabilities.read().await
     }
 
     pub async fn set_recv_dir(&self, dir: PathBuf) {
@@ -597,6 +613,8 @@ impl Host {
                     let host = self.clone();
                     let core = core.clone();
                     let tunnels = tunnels.clone();
+                    let conn = connection.clone();
+                    let is_relay = relay_id.is_some();
                     channels.spawn(async move {
                         let tag = timeout(STREAM_HEADER_TIMEOUT, recv.read_u8()).await;
                         let Ok(Ok(tag)) = tag else {
@@ -608,7 +626,7 @@ impl Host {
                             reject_stream(&mut send, &mut recv);
                             return;
                         };
-                        if let Err(error) = host.channel(tag, send, recv).await {
+                        if let Err(error) = host.channel(tag, send, recv, conn, is_relay).await {
                             tracing::debug!(%error, "host stream ended");
                         }
                     });
@@ -623,10 +641,30 @@ impl Host {
         Ok(())
     }
 
-    async fn channel(&self, tag: u8, mut send: SendStream, mut recv: RecvStream) -> Result<()> {
+    async fn channel(
+        &self,
+        tag: u8,
+        mut send: SendStream,
+        mut recv: RecvStream,
+        connection: Connection,
+        is_relay: bool,
+    ) -> Result<()> {
+        let caps = *self.capabilities.read().await;
         match tag {
             STREAM_TAG_DESKTOP => {
-                let Ok(_permit) = self.desktop.try_acquire() else {
+                if !caps.desktop {
+                    write_frame(
+                        &mut send,
+                        &HostDesktopMsg::Error("被控端策略已禁用远程桌面".into()),
+                    )
+                    .await?;
+                    send.finish()?;
+                    let _ = recv.stop(0u32.into());
+                    return Ok(());
+                }
+                let Ok(Ok(_permit)) =
+                    timeout(Duration::from_millis(1500), self.desktop.acquire()).await
+                else {
                     write_frame(
                         &mut send,
                         &HostDesktopMsg::Error("远端桌面已有活动会话".into()),
@@ -636,31 +674,83 @@ impl Host {
                     let _ = recv.stop(0u32.into());
                     return Ok(());
                 };
-                serve_desktop(send, recv, self.config.capture.clone()).await
+                serve_desktop(
+                    send,
+                    recv,
+                    self.config.capture.clone(),
+                    caps,
+                    connection,
+                    is_relay,
+                )
+                .await
             }
-            STREAM_TAG_SSH => miryn_ssh::serve_ssh_stream(QuicIo(send, recv)).await,
+            STREAM_TAG_SSH => {
+                if !caps.ssh {
+                    reject_stream(&mut send, &mut recv);
+                    bail!("SSH stream disabled by host capability policy");
+                }
+                miryn_ssh::serve_ssh_stream(QuicIo(send, recv)).await
+            }
             STREAM_TAG_FILE => {
+                if !caps.file_upload {
+                    reject_stream(&mut send, &mut recv);
+                    bail!("file upload disabled by host capability policy");
+                }
                 let dir = self.recv_dir.read().await.clone();
                 receive_file(send, recv, &dir).await
             }
             STREAM_TAG_FILE_LIST => {
+                if !caps.file_download {
+                    reject_stream(&mut send, &mut recv);
+                    bail!("file browsing disabled by host capability policy");
+                }
                 let dir = self.recv_dir.read().await.clone();
                 serve_list(send, recv, &dir).await
             }
             STREAM_TAG_FILE_DOWNLOAD => {
+                if !caps.file_download {
+                    reject_stream(&mut send, &mut recv);
+                    bail!("file download disabled by host capability policy");
+                }
                 let dir = self.recv_dir.read().await.clone();
                 serve_download(send, recv, &dir).await
             }
-            STREAM_TAG_AUDIO => crate::audio::serve(send, self.config.capture.mock).await,
-            STREAM_TAG_MIC => match crate::audio::receive_mic(recv, self.config.capture.mock).await
-            {
-                Ok(()) => Ok(send.finish()?),
-                Err(error) => {
-                    let _ = send.reset(1u32.into());
-                    Err(error)
+            STREAM_TAG_AUDIO => {
+                if !caps.audio {
+                    reject_stream(&mut send, &mut recv);
+                    bail!("remote audio disabled by host capability policy");
                 }
-            },
-            STREAM_TAG_TUNNEL => serve_tunnel(send, recv).await,
+                crate::audio::serve(send, self.config.capture.mock).await
+            }
+            STREAM_TAG_MIC => {
+                if !caps.mic {
+                    reject_stream(&mut send, &mut recv);
+                    bail!("remote mic disabled by host capability policy");
+                }
+                match crate::audio::receive_mic(recv, self.config.capture.mock).await {
+                    Ok(()) => Ok(send.finish()?),
+                    Err(error) => {
+                        let _ = send.reset(1u32.into());
+                        Err(error)
+                    }
+                }
+            }
+            STREAM_TAG_TUNNEL => {
+                if !caps.tunnel {
+                    write_frame(
+                        &mut send,
+                        &TunnelOpenResponse {
+                            accepted: false,
+                            reason: Some("被控端策略已禁用端口隧道转发".into()),
+                        },
+                    )
+                    .await?;
+                    send.finish()?;
+                    let _ = recv.stop(0u32.into());
+                    return Ok(());
+                }
+                serve_tunnel(send, recv).await
+            }
             _ => {
                 reject_stream(&mut send, &mut recv);
                 bail!("unrecognized host stream")
@@ -958,10 +1048,64 @@ impl CodecPreference {
     }
 }
 
+/// Live AIMD bitrate scale controller driven by QUIC send latency and RTT.
+struct AdaptiveBitrate {
+    scale_pct: u16,
+    last_step_down: Option<Instant>,
+    healthy_since: Option<Instant>,
+    last_step_up: Option<Instant>,
+}
+
+impl AdaptiveBitrate {
+    fn new(is_relay: bool) -> Self {
+        Self {
+            scale_pct: if is_relay { 75 } else { 100 },
+            last_step_down: None,
+            healthy_since: None,
+            last_step_up: None,
+        }
+    }
+
+    fn scale_pct(&self) -> u16 {
+        self.scale_pct
+    }
+
+    fn observe(&mut self, send_ms: f32, rtt_ms: f32, now: Instant) -> u16 {
+        let congested = send_ms > 28.0 || rtt_ms > 110.0;
+        let healthy = send_ms < 12.0 && rtt_ms < 60.0;
+        if congested {
+            self.healthy_since = None;
+            if self
+                .last_step_down
+                .is_none_or(|prev| now.duration_since(prev) >= Duration::from_millis(400))
+            {
+                self.scale_pct = ((u32::from(self.scale_pct) * 75) / 100).clamp(30, 100) as u16;
+                self.last_step_down = Some(now);
+            }
+        } else if healthy {
+            let since = *self.healthy_since.get_or_insert(now);
+            if now.duration_since(since) >= Duration::from_secs(2)
+                && self
+                    .last_step_up
+                    .is_none_or(|prev| now.duration_since(prev) >= Duration::from_millis(1500))
+            {
+                self.scale_pct = (self.scale_pct + 10).min(100);
+                self.last_step_up = Some(now);
+            }
+        } else {
+            self.healthy_since = None;
+        }
+        self.scale_pct
+    }
+}
+
 async fn serve_desktop(
     mut send: SendStream,
     mut recv: RecvStream,
     config: CaptureConfig,
+    caps: HostCapabilities,
+    connection: Connection,
+    is_relay: bool,
 ) -> Result<()> {
     let ClientDesktopMsg::Start { sharp_444, vdd } =
         timeout(Duration::from_secs(5), read_frame(&mut recv)).await??
@@ -1019,7 +1163,19 @@ async fn serve_desktop(
     capture.select_display(initial_target.region.clone(), initial_target.resolution);
     #[cfg(target_os = "windows")]
     let mut display_failures = capture.display_failures();
+    #[cfg(target_os = "windows")]
+    let mut host_lock_rx = capture.lock_state();
+    #[cfg(target_os = "windows")]
+    let clipboard_lock_rx = capture.lock_state();
+    #[cfg(target_os = "windows")]
+    let mut host_locked = host_lock_rx.as_ref().is_some_and(|rx| *rx.borrow());
+    #[cfg(not(target_os = "windows"))]
+    let host_locked = false;
     write_desktop_message(&mut send, &HostDesktopMsg::Displays(displays.list())).await?;
+    let mut abr = AdaptiveBitrate::new(is_relay);
+    let bitrate_scale = Arc::new(AtomicU16::new(abr.scale_pct()));
+    let writer_bitrate_scale = bitrate_scale.clone();
+    let writer_conn = connection.clone();
     let (finish, mut finishing) = oneshot::channel::<Option<String>>();
     let writer = async {
         let mut last_h264_frame = None;
@@ -1046,7 +1202,12 @@ async fn serve_desktop(
                         FramePixels::H264 { .. } => last_h264_frame = Some(frame.frame_id),
                         _ => last_h264_frame = None,
                     }
+                    let send_started = Instant::now();
                     write_desktop_message(&mut send, &HostDesktopMsg::Frame(frame)).await?;
+                    let send_ms = send_started.elapsed().as_secs_f32() * 1000.0;
+                    let rtt_ms = writer_conn.rtt().as_secs_f32() * 1000.0;
+                    let next_scale = abr.observe(send_ms, rtt_ms, Instant::now());
+                    writer_bitrate_scale.store(next_scale, Ordering::Relaxed);
                 }
             }
         }
@@ -1059,32 +1220,57 @@ async fn serve_desktop(
             loop {
                 #[cfg(target_os = "windows")]
                 let message = {
-                    // Keep the frame read alive across topology notifications.
+                    // Keep the frame read alive across topology and OS lock notifications.
                     let incoming = read_frame(&mut recv);
                     tokio::pin!(incoming);
                     loop {
-                        let Some(failures) = display_failures.as_mut() else {
-                            break incoming.await?;
-                        };
                         tokio::select! {
                             message = &mut incoming => break message?,
-                            result = failures.changed() => {
+                            result = async {
+                                match display_failures.as_mut() {
+                                    Some(failures) => failures.changed().await,
+                                    None => std::future::pending().await,
+                                }
+                            } => {
                                 if result.is_err() {
                                     display_failures = None;
                                     continue;
                                 }
-                                let failed_output = failures.borrow_and_update().clone();
-                                if let Some(output) = failed_output {
-                                    if let Ok(physical) = crate::capture::windows_displays().await {
-                                        if displays.recover_disconnected_display(&output, physical) {
-                                            release_input(&mut input, &mut pressed).await;
-                                            let target = displays.target();
-                                            input.select_display(target.region.clone());
-                                            selected.send_replace(target);
-                                            replies.send(HostDesktopMsg::Displays(displays.list())).await?;
+                                let failed_output = display_failures
+                                    .as_mut()
+                                    .and_then(|failures| failures.borrow_and_update().clone());
+                                if !host_locked {
+                                    if let Some(output) = failed_output {
+                                        if let Ok(physical) = crate::capture::windows_displays().await {
+                                            if displays.recover_disconnected_display(&output, physical) {
+                                                release_input(&mut input, &mut pressed).await;
+                                                let target = displays.target();
+                                                input.select_display(target.region.clone());
+                                                selected.send_replace(target);
+                                                replies.send(HostDesktopMsg::Displays(displays.list())).await?;
+                                            }
                                         }
                                     }
                                 }
+                            }
+                            result = async {
+                                match host_lock_rx.as_mut() {
+                                    Some(rx) => rx.changed().await,
+                                    None => std::future::pending().await,
+                                }
+                            } => {
+                                if result.is_err() {
+                                    host_lock_rx = None;
+                                    continue;
+                                }
+                                let now_locked = host_lock_rx
+                                    .as_mut()
+                                    .is_some_and(|rx| *rx.borrow_and_update());
+                                if now_locked && !host_locked {
+                                    tracing::info!("host desktop locked; releasing remote input");
+                                    release_input(&mut input, &mut pressed).await;
+                                }
+                                host_locked = now_locked;
                             }
                         }
                     }
@@ -1096,7 +1282,7 @@ async fn serve_desktop(
                     ClientDesktopMsg::Start { .. } => bail!("desktop already started"),
                     ClientDesktopMsg::SetOptions(next) => {
                         if next.privacy_curtain { release_input(&mut input, &mut pressed).await; }
-                        if displays.resolution.is_none() && next.vdd != options.borrow().vdd {
+                        if !host_locked && displays.resolution.is_none() && next.vdd != options.borrow().vdd {
                             displays.set_legacy(next.vdd, &config).await?;
                             let target = displays.target();
                             input.select_display(target.region.clone());
@@ -1105,7 +1291,7 @@ async fn serve_desktop(
                         options.send_replace(next);
                     }
                     ClientDesktopMsg::Input(event) => {
-                        let blocked = view_only || options.borrow().privacy_curtain;
+                        let blocked = view_only || options.borrow().privacy_curtain || host_locked;
                         apply_desktop_input(&mut input, &mut pressed, event, blocked).await;
                     }
                     ClientDesktopMsg::SetViewOnly(flag) => {
@@ -1123,7 +1309,7 @@ async fn serve_desktop(
                         }
                     }
                     ClientDesktopMsg::Clipboard(text) => {
-                        if text.len() <= MAX_CLIPBOARD_BYTES && !config.mock {
+                        if caps.clipboard && text.len() <= MAX_CLIPBOARD_BYTES && !config.mock {
                             clipboard.send(text).await?;
                         }
                     }
@@ -1141,7 +1327,7 @@ async fn serve_desktop(
                     message @ (ClientDesktopMsg::SetVirtualResolution { .. }
                         | ClientDesktopMsg::ExtendVirtualDisplay { .. }
                         | ClientDesktopMsg::ClearVirtualResolution
-                        | ClientDesktopMsg::RemoveVirtualDisplay) if !view_only =>
+                        | ClientDesktopMsg::RemoveVirtualDisplay) if !view_only && !host_locked =>
                     {
                         let remove = matches!(message, ClientDesktopMsg::RemoveVirtualDisplay);
                         let (mode, extend) = match message {
@@ -1220,6 +1406,8 @@ async fn serve_desktop(
                     prefer_h264: preference.prefer_h264,
                     #[cfg(target_os = "windows")]
                     force_keyframe,
+                    #[cfg(target_os = "windows")]
+                    bitrate_scale_pct: bitrate_scale.load(Ordering::Relaxed),
                 }).await? else {
                     continue;
                 };
@@ -1242,12 +1430,20 @@ async fn serve_desktop(
             loop {
                 tokio::select! {
                     Some(text) = writes.recv() => {
+                        #[cfg(target_os = "windows")]
+                        if clipboard_lock_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+                            continue;
+                        }
                         match write_for_capture(&config, &text).await {
                             Ok(()) => last_seen = Some(Sha256::digest(text.as_bytes())),
                             Err(error) => tracing::debug!(%error, "desktop clipboard write failed"),
                         }
                     }
                     _ = clipboard_tick.tick() => {
+                        #[cfg(target_os = "windows")]
+                        if clipboard_lock_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+                            continue;
+                        }
                         if let Some(text) = read_for_capture(&config).await {
                             let hash = Sha256::digest(text.as_bytes());
                             if last_seen != Some(hash) {
@@ -1258,7 +1454,7 @@ async fn serve_desktop(
                     }
                 }
             }
-        }, if !config.mock => (result, false),
+        }, if !config.mock && caps.clipboard => (result, false),
     };
     release_input(&mut input, &mut pressed).await;
     input.close().await;
@@ -1422,5 +1618,23 @@ mod tests {
         assert!(pressed.is_empty());
         apply_desktop_input(&mut input, &mut pressed, click(), false).await;
         assert_eq!(pressed.len(), 1);
+    }
+
+    #[test]
+    fn adaptive_bitrate_steps_down_on_congestion_and_recovers_when_healthy() {
+        let t0 = Instant::now();
+        let mut abr = AdaptiveBitrate::new(false);
+        assert_eq!(abr.scale_pct(), 100);
+        // Congestion drops bitrate scale by 25% immediately, with 400ms cooldown.
+        assert_eq!(abr.observe(35.0, 40.0, t0), 75);
+        assert_eq!(abr.observe(35.0, 40.0, t0 + Duration::from_millis(200)), 75);
+        assert_eq!(abr.observe(35.0, 40.0, t0 + Duration::from_millis(500)), 56);
+        // Healthy delivery ramps back up gently after 2s sustained health.
+        assert_eq!(abr.observe(6.0, 20.0, t0 + Duration::from_secs(1)), 56);
+        assert_eq!(abr.observe(6.0, 20.0, t0 + Duration::from_secs(3)), 66);
+        assert_eq!(abr.observe(6.0, 20.0, t0 + Duration::from_secs(5)), 76);
+
+        let relay = AdaptiveBitrate::new(true);
+        assert_eq!(relay.scale_pct(), 75);
     }
 }

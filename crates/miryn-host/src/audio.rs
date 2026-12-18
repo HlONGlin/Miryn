@@ -12,6 +12,38 @@ use crate::protocol::AudioPacket;
 const SAMPLE_RATE: u32 = 48_000;
 const CHANNELS: u8 = 2;
 const FRAME_BYTES: usize = SAMPLE_RATE as usize / 50 * CHANNELS as usize * 2;
+/// Peak absolute PCM amplitude (~-63 dBFS) below which a 20 ms frame is considered silent.
+const SILENCE_THRESHOLD_PCM: i32 = 24;
+/// Number of 20 ms silent frames (200 ms) transmitted after audio ends so playback tails stay smooth.
+const SILENCE_HANGOVER_FRAMES: u8 = 10;
+
+/// Discontinuous Transmission (DTX) silence gate to avoid wasting 1.536 Mbps on idle raw PCM.
+#[derive(Default)]
+pub struct SilenceGate {
+    hangover: u8,
+}
+
+impl SilenceGate {
+    pub fn should_transmit(&mut self, pcm_i16_le: &[u8]) -> bool {
+        let audible = pcm_i16_le.chunks_exact(2).any(|pair| {
+            let sample = i16::from_le_bytes([pair[0], pair[1]]);
+            i32::from(sample).abs() >= SILENCE_THRESHOLD_PCM
+        });
+        if audible {
+            self.hangover = SILENCE_HANGOVER_FRAMES;
+            true
+        } else if self.hangover > 0 {
+            self.hangover -= 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.hangover = 0;
+    }
+}
 
 fn audio_packet(seq: u64, pcm_i16_le: Vec<u8>) -> AudioPacket {
     AudioPacket {
@@ -142,7 +174,15 @@ async fn stream_loopback(send: &mut SendStream) -> Result<()> {
                     return Ok(());
                 }
             };
+            let mut gate = SilenceGate::default();
             while let Some(packet) = capture.recv().await {
+                if miryn_media::desktop_state::is_desktop_locked() {
+                    gate.reset();
+                    continue;
+                }
+                if !gate.should_transmit(&packet.pcm_i16_le) {
+                    continue;
+                }
                 write_frame(send, &packet).await?;
             }
             Ok(())
@@ -162,16 +202,22 @@ pub(crate) async fn receive_mic(mut recv: RecvStream, mock: bool) -> Result<()> 
     let mut linux_output = linux::MicOutput::new().await;
     let mut output = None;
     loop {
-        #[cfg(target_os = "linux")]
-        let played = linux_output.write(&packet.pcm_i16_le).await;
-        #[cfg(not(target_os = "linux"))]
-        let played = false;
-        if !played {
-            let output = match &mut output {
-                Some(output) => output,
-                slot => slot.insert(AudioPlayback::host_output().await?),
-            };
-            output.push(&packet.pcm_i16_le)?;
+        #[cfg(windows)]
+        let blocked = miryn_media::desktop_state::is_desktop_locked();
+        #[cfg(not(windows))]
+        let blocked = false;
+        if !blocked {
+            #[cfg(target_os = "linux")]
+            let played = linux_output.write(&packet.pcm_i16_le).await;
+            #[cfg(not(target_os = "linux"))]
+            let played = false;
+            if !played {
+                let output = match &mut output {
+                    Some(output) => output,
+                    slot => slot.insert(AudioPlayback::host_output().await?),
+                };
+                output.push(&packet.pcm_i16_le)?;
+            }
         }
         match read_audio_packet(&mut recv).await? {
             Some(next) => packet = next,
@@ -202,18 +248,23 @@ mod linux {
             let monitor = default_monitor().await;
             let mut frame = [0; FRAME_BYTES];
             let mut seq = 0;
+            let mut gate = super::SilenceGate::default();
             for tool in ["parec", "ffmpeg"] {
                 let Ok((_child, mut stdout)) = launch(tool, &monitor) else {
                     continue;
                 };
+                let mut produced = false;
                 while matches!(
                     timeout(SOURCE_TIMEOUT, stdout.read_exact(&mut frame)).await,
                     Ok(Ok(_))
                 ) {
-                    write_frame(send, &audio_packet(seq, frame.to_vec())).await?;
-                    seq += 1;
+                    produced = true;
+                    if gate.should_transmit(&frame) {
+                        write_frame(send, &audio_packet(seq, frame.to_vec())).await?;
+                        seq += 1;
+                    }
                 }
-                if seq > 0 {
+                if produced {
                     break;
                 }
             }
@@ -459,5 +510,24 @@ mod tests {
             convert_to_48k_stereo_s16le(&vec![0.0; 882], 44_100, 1).len(),
             FRAME_BYTES
         );
+    }
+
+    #[test]
+    fn silence_gate_suppresses_idle_pcm_with_hangover_tail() {
+        let mut gate = SilenceGate::default();
+        let silent = vec![0u8; FRAME_BYTES];
+        let mut audible = vec![0u8; FRAME_BYTES];
+        audible[100..102].copy_from_slice(&512i16.to_le_bytes());
+
+        // Pure silence is immediately suppressed (0 bps idle).
+        assert!(!gate.should_transmit(&silent));
+        // Audible frame opens gate immediately.
+        assert!(gate.should_transmit(&audible));
+        // Exactly SILENCE_HANGOVER_FRAMES silent tail frames are transmitted.
+        for _ in 0..SILENCE_HANGOVER_FRAMES {
+            assert!(gate.should_transmit(&silent));
+        }
+        // Subsequent silent frames are suppressed again.
+        assert!(!gate.should_transmit(&silent));
     }
 }

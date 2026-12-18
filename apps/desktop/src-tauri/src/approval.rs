@@ -6,9 +6,9 @@ use std::{
 
 use miryn_host::auth::{ApprovalHandler, IncomingConnectionRequest};
 use serde::Serialize;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 #[cfg(not(target_os = "android"))]
-use tauri::{Manager, UserAttentionType};
+use tauri::UserAttentionType;
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
@@ -41,6 +41,10 @@ impl Approvals {
         })
     }
 
+    pub(crate) fn dismiss_all(&self) {
+        self.0.lock().unwrap().clear();
+    }
+
     pub fn pending(&self) -> Vec<ApprovalRequest> {
         self.0
             .lock()
@@ -59,6 +63,11 @@ impl Approvals {
     }
 
     async fn ask(&self, app: AppHandle, incoming: IncomingConnectionRequest) -> bool {
+        let state = app.state::<crate::state::AppState>();
+        let transition = state.lock_transition.lock().await;
+        if state.is_locked().await {
+            return false;
+        }
         let request_id = Uuid::new_v4().to_string();
         let request = ApprovalRequest {
             request_id: request_id.clone(),
@@ -76,7 +85,7 @@ impl Approvals {
         );
         let _pending = PendingRequest {
             approvals: self.clone(),
-            app,
+            app: app.clone(),
             request_id,
         };
         let app = &_pending.app;
@@ -93,6 +102,7 @@ impl Approvals {
             }
         }
         let _ = app.emit_to("main", "incoming-connection-request", request);
+        drop(transition);
         matches!(
             tokio::time::timeout(APPROVAL_TIMEOUT, wait).await,
             Ok(Ok(true))
@@ -112,5 +122,30 @@ impl Drop for PendingRequest {
         let _ = self
             .app
             .emit_to("main", "incoming-connection-resolved", &self.request_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn lock_cancels_pending_approval() {
+        let approvals = Approvals::default();
+        let (answer, wait) = oneshot::channel();
+        let request = ApprovalRequest {
+            request_id: "pending".into(),
+            caller_device_id: "peer".into(),
+            caller_name: "test".into(),
+            route_label: "test".into(),
+        };
+        approvals.0.lock().unwrap().insert(
+            request.request_id.clone(),
+            PendingApproval { request, answer },
+        );
+        approvals.dismiss_all();
+        assert!(wait.await.is_err());
+        assert!(!approvals.respond("pending", true));
+        assert!(approvals.pending().is_empty());
     }
 }

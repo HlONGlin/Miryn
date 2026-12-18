@@ -1,8 +1,9 @@
 use std::{
     collections::{hash_map::Entry, HashMap},
     net::{Ipv4Addr, SocketAddr},
+    path::Path,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
     time::Duration,
@@ -14,7 +15,8 @@ use miryn_proto::{
     read_frame, write_frame, AuthSigner, RelayConnectRequest, RelayConnectResponse, RelayRole,
 };
 use quinn::{
-    crypto::rustls::QuicClientConfig, Connection, Endpoint, Incoming, RecvStream, SendStream,
+    crypto::rustls::QuicClientConfig, Connection, Endpoint, IdleTimeout, Incoming, RecvStream,
+    SendStream,
 };
 use rustls::{
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
@@ -22,8 +24,8 @@ use rustls::{
     pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime},
     DigitallySignedStruct, SignatureScheme,
 };
+use sha2::{Digest, Sha256};
 use tokio::{
-    io,
     sync::{oneshot, Mutex},
     task::JoinSet,
     time,
@@ -49,36 +51,58 @@ struct PendingPeer {
 pub struct QuicRelayServer {
     endpoint: Endpoint,
     signer: AuthSigner,
+    cert_sha256: String,
     pending: Arc<Mutex<HashMap<String, PendingPeer>>>,
     active_relays: Arc<AtomicUsize>,
+    forwarded: Arc<AtomicU64>,
 }
 
 impl QuicRelayServer {
     pub fn bind(addr: SocketAddr, signer: AuthSigner) -> Result<Self> {
+        let cert_dir = std::env::var_os("MIRYN_RELAY_CERT_DIR").map(std::path::PathBuf::from);
+        Self::bind_with_cert_dir(addr, signer, cert_dir.as_deref())
+    }
+
+    pub fn bind_with_cert_dir(
+        addr: SocketAddr,
+        signer: AuthSigner,
+        cert_dir: Option<&Path>,
+    ) -> Result<Self> {
         let _ = ring_provider().install_default();
-        let rcgen::CertifiedKey { cert, key_pair } = rcgen::generate_simple_self_signed(vec![
-            "miryn.local".to_owned(),
-            "localhost".to_owned(),
-            "127.0.0.1".to_owned(),
-        ])?;
+        let (cert_der, key_der) = load_or_generate_relay_cert(cert_dir)?;
+        let cert_sha256 = hex::encode(Sha256::digest(cert_der.as_ref()));
         let mut config = quinn::ServerConfig::with_single_cert(
-            vec![cert.der().clone()],
-            PrivatePkcs8KeyDer::from(key_pair.serialize_der()).into(),
+            vec![cert_der],
+            PrivatePkcs8KeyDer::from(key_der).into(),
         )?;
         let mut transport = quinn::TransportConfig::default();
-        transport.keep_alive_interval(Some(Duration::from_secs(10)));
+        transport.keep_alive_interval(Some(Duration::from_secs(3)));
+        if let Ok(idle) = IdleTimeout::try_from(Duration::from_secs(15)) {
+            transport.max_idle_timeout(Some(idle));
+        }
         config.transport_config(Arc::new(transport));
 
         Ok(Self {
             endpoint: Endpoint::server(config, addr)?,
             signer,
+            cert_sha256,
             pending: Arc::new(Mutex::new(HashMap::new())),
             active_relays: Arc::new(AtomicUsize::new(0)),
+            forwarded: Default::default(),
         })
+    }
+
+    pub fn certificate_sha256(&self) -> &str {
+        &self.cert_sha256
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr> {
         Ok(self.endpoint.local_addr()?)
+    }
+
+    /// Payload bytes accepted by the outgoing QUIC stream/datagram API, both directions.
+    pub fn forwarded_bytes(&self) -> u64 {
+        self.forwarded.load(Ordering::Relaxed)
     }
 
     pub fn active_relays(&self) -> usize {
@@ -218,9 +242,9 @@ impl QuicRelayServer {
         tokio::select! {
             _ = a.closed() => {},
             _ = b.closed() => {},
-            _ = relay_streams(&a, &b, first.stream, second.stream) => {},
-            _ = relay_datagrams(&a, &b) => {},
-            _ = relay_datagrams(&b, &a) => {},
+            _ = relay_streams(&a, &b, first.stream, second.stream, &self.forwarded) => {},
+            _ = relay_datagrams(&a, &b, &self.forwarded) => {},
+            _ = relay_datagrams(&b, &a, &self.forwarded) => {},
         }
         a.close(0u32.into(), b"relay ended");
         b.close(0u32.into(), b"relay ended");
@@ -273,13 +297,14 @@ async fn relay_streams(
     b: &Connection,
     first: BiStream,
     second: BiStream,
+    forwarded: &Arc<AtomicU64>,
 ) -> Result<()> {
     let mut streams = JoinSet::new();
-    streams.spawn(copy_bi(first, second));
+    streams.spawn(copy_bi(first, second, forwarded.clone()));
     loop {
         tokio::select! {
-            stream = a.accept_bi() => { streams.spawn(open_and_copy(stream?, b.clone())); }
-            stream = b.accept_bi() => { streams.spawn(open_and_copy(stream?, a.clone())); }
+            stream = a.accept_bi() => { streams.spawn(open_and_copy(stream?, b.clone(), forwarded.clone())); }
+            stream = b.accept_bi() => { streams.spawn(open_and_copy(stream?, a.clone(), forwarded.clone())); }
             Some(result) = streams.join_next() => {
                 if let Err(error) = result? {
                     tracing::debug!(%error, "QUIC relay stream ended");
@@ -289,30 +314,50 @@ async fn relay_streams(
     }
 }
 
-async fn open_and_copy(stream: BiStream, dest: Connection) -> Result<()> {
-    copy_bi(stream, dest.open_bi().await?).await
+async fn open_and_copy(
+    stream: BiStream,
+    dest: Connection,
+    forwarded: Arc<AtomicU64>,
+) -> Result<()> {
+    copy_bi(stream, dest.open_bi().await?, forwarded).await
 }
 
 async fn copy_bi(
     (mut a_send, mut a_recv): BiStream,
     (mut b_send, mut b_recv): BiStream,
+    forwarded: Arc<AtomicU64>,
 ) -> Result<()> {
-    async fn copy(source: &mut RecvStream, dest: &mut SendStream) -> Result<()> {
-        io::copy(source, dest).await?;
+    async fn copy(
+        source: &mut RecvStream,
+        dest: &mut SendStream,
+        forwarded: &AtomicU64,
+    ) -> Result<()> {
+        while let Some(chunk) = source.read_chunk(64 * 1024, true).await? {
+            let mut remaining = chunk.bytes.as_ref();
+            while !remaining.is_empty() {
+                let written = dest.write(remaining).await?;
+                anyhow::ensure!(written > 0, "relay write made no progress");
+                forwarded.fetch_add(written as u64, Ordering::Relaxed);
+                remaining = &remaining[written..];
+            }
+        }
         dest.finish()?;
         Ok(())
     }
     tokio::try_join!(
-        copy(&mut a_recv, &mut b_send),
-        copy(&mut b_recv, &mut a_send)
+        copy(&mut a_recv, &mut b_send, &forwarded),
+        copy(&mut b_recv, &mut a_send, &forwarded)
     )?;
     Ok(())
 }
 
-async fn relay_datagrams(source: &Connection, dest: &Connection) {
+async fn relay_datagrams(source: &Connection, dest: &Connection, forwarded: &AtomicU64) {
     while let Ok(datagram) = source.read_datagram().await {
+        let len = datagram.len();
         if let Err(error) = dest.send_datagram(datagram) {
             tracing::trace!(%error, "QUIC relay dropped datagram");
+        } else {
+            forwarded.fetch_add(len as u64, Ordering::Relaxed);
         }
     }
 }
@@ -386,5 +431,70 @@ impl ServerCertVerifier for SkipServerCertificate {
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+fn load_or_generate_relay_cert(dir: Option<&Path>) -> Result<(CertificateDer<'static>, Vec<u8>)> {
+    if let Some(dir) = dir {
+        let cert_path = dir.join("relay-cert.der");
+        let key_path = dir.join("relay-key.der");
+        if cert_path.is_file() && key_path.is_file() {
+            let cert_bytes = std::fs::read(&cert_path)?;
+            let key_bytes = std::fs::read(&key_path)?;
+            if !cert_bytes.is_empty() && !key_bytes.is_empty() {
+                return Ok((CertificateDer::from(cert_bytes), key_bytes));
+            }
+        }
+        std::fs::create_dir_all(dir)?;
+        let rcgen::CertifiedKey { cert, key_pair } = rcgen::generate_simple_self_signed(vec![
+            "miryn.local".to_owned(),
+            "localhost".to_owned(),
+            "127.0.0.1".to_owned(),
+        ])?;
+        let cert_der = cert.der().clone();
+        let key_der = key_pair.serialize_der();
+        std::fs::write(&cert_path, cert_der.as_ref())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .mode(0o600)
+                .open(&key_path)?;
+            f.write_all(&key_der)?;
+        }
+        #[cfg(not(unix))]
+        std::fs::write(&key_path, &key_der)?;
+        return Ok((cert_der, key_der));
+    }
+    let rcgen::CertifiedKey { cert, key_pair } = rcgen::generate_simple_self_signed(vec![
+        "miryn.local".to_owned(),
+        "localhost".to_owned(),
+        "127.0.0.1".to_owned(),
+    ])?;
+    Ok((cert.der().clone(), key_pair.serialize_der()))
+}
+
+#[cfg(test)]
+mod cert_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn persistent_relay_cert_keeps_stable_fingerprint_across_restarts() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("miryn-relay-cert-{}", uuid::Uuid::new_v4()));
+        let signer = AuthSigner::new(b"test-secret");
+        let r1 = QuicRelayServer::bind_with_cert_dir("127.0.0.1:0".parse()?, signer.clone(), Some(&dir))?;
+        let fp1 = r1.certificate_sha256().to_owned();
+        r1.close();
+        let r2 = QuicRelayServer::bind_with_cert_dir("127.0.0.1:0".parse()?, signer, Some(&dir))?;
+        let fp2 = r2.certificate_sha256().to_owned();
+        r2.close();
+        assert_eq!(fp1.len(), 64);
+        assert_eq!(fp1, fp2);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

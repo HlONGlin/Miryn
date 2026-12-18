@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Lock } from 'lucide-react';
-import { errorText } from '../lib/tauriBridge';
+import { bridge, errorText } from '../lib/tauriBridge';
 import { useMirynStore } from '../stores/useMirynStore';
 import { MirynLogo } from './MirynLogo';
 
@@ -10,6 +10,26 @@ export function AppLockOverlay() {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    let active = true;
+    const subscription = bridge.lockChanged((status) => {
+      if (!active) return;
+      const store = useMirynStore.getState();
+      store.applyLock(status);
+      if (!status.locked) void store.refresh();
+    });
+    void subscription.then(() => {
+      if (active) void useMirynStore.getState().refreshLockState();
+    }).catch((err) => notify(errorText(err)));
+    const sync = () => void useMirynStore.getState().refreshLockState();
+    window.addEventListener('focus', sync);
+    return () => {
+      active = false;
+      window.removeEventListener('focus', sync);
+      void subscription.then((stop) => stop()).catch(() => {});
+    };
+  }, [notify]);
 
   useEffect(() => {
     if (lockState.locked) {
@@ -60,6 +80,10 @@ export function AppLockOverlay() {
   }, [lockState.hasPin, lockState.locked, lockState.autoLockMinutes, lockApp]);
 
   if (!lockState.locked) return null;
+
+  if (!lockState.hasPin) return <div className="app-lock-overlay" role="status">
+    <div className="app-lock-card">正在等待系统桌面可用</div>
+  </div>;
 
   async function submit(event: React.FormEvent) {
     event.preventDefault();

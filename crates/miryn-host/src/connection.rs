@@ -428,13 +428,9 @@ impl ControlPlane<'_> {
         pin: [u8; 32],
         meshes: &MeshEndpoints,
     ) -> Option<(RemoteConnection, Option<Uuid>)> {
-        for (addresses, route) in [
-            (&device.lan_ips, Route::Direct),
-            (&device.mesh_ips, Route::Mesh(MeshKind::EasyTier)),
-        ] {
-            if let Some(conn) = try_direct(addresses, device.quic_port, pin, route).await {
-                return Some((conn, None));
-            }
+        let candidates = collect_direct_candidates(device);
+        if let Some(conn) = try_direct_candidates(&candidates, pin).await {
+            return Some((conn, None));
         }
 
         let binary = bridge_binary().await;
@@ -708,6 +704,92 @@ pub async fn connect_via_relay_ticket(
     .await
 }
 
+fn collect_direct_candidates(device: &DeviceRecord) -> Vec<(SocketAddr, Route, u64)> {
+    let mut candidates = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    if device.quic_port != 0 {
+        for address in device.lan_ips.iter().take(12) {
+            if let Some(ip) = parse_usable_ip(address) {
+                let addr = SocketAddr::new(ip, device.quic_port);
+                if seen.insert(addr) {
+                    let route = if ip.is_ipv6() {
+                        Route::Ipv6Direct
+                    } else {
+                        Route::Direct
+                    };
+                    candidates.push((addr, route, 0));
+                }
+            }
+        }
+        for address in device.mesh_ips.iter().take(8) {
+            if let Some(ip) = parse_usable_ip(address) {
+                let addr = SocketAddr::new(ip, device.quic_port);
+                if seen.insert(addr) {
+                    candidates.push((addr, Route::Mesh(MeshKind::EasyTier), 45));
+                }
+            }
+        }
+    }
+    if let Some(raw_public) = device.public_addr.as_deref() {
+        let parsed = raw_public.trim().parse::<SocketAddr>().ok().or_else(|| {
+            (device.quic_port != 0)
+                .then(|| parse_usable_ip(raw_public).map(|ip| SocketAddr::new(ip, device.quic_port)))
+                .flatten()
+        });
+        if let Some(addr) = parsed {
+            let ip = addr.ip();
+            if !ip.is_unspecified() && !ip.is_multicast() && addr.port() != 0 && seen.insert(addr) {
+                let route = if ip.is_ipv6() {
+                    Route::Ipv6Direct
+                } else {
+                    Route::IpDirect
+                };
+                candidates.push((addr, route, 60));
+            }
+        }
+    }
+    candidates
+}
+
+fn parse_usable_ip(raw: &str) -> Option<IpAddr> {
+    let ip = raw
+        .trim()
+        .split('/')
+        .next()
+        .unwrap_or_default()
+        .trim_matches(|c| c == '[' || c == ']')
+        .parse::<IpAddr>()
+        .ok()?;
+    if ip.is_unspecified() || ip.is_multicast() {
+        return None;
+    }
+    Some(ip)
+}
+
+async fn try_direct_candidates(
+    candidates: &[(SocketAddr, Route, u64)],
+    fingerprint: [u8; 32],
+) -> Option<RemoteConnection> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let mut attempts = JoinSet::new();
+    for &(addr, route, stagger_ms) in candidates.iter().take(20) {
+        attempts.spawn(async move {
+            if stagger_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(stagger_ms)).await;
+            }
+            timeout(DIRECT_TIMEOUT, dial(addr, Some(fingerprint), route)).await
+        });
+    }
+    while let Some(result) = attempts.join_next().await {
+        if let Ok(Ok(Ok(connection))) = result {
+            return Some(connection);
+        }
+    }
+    None
+}
+
 async fn try_direct(
     addresses: &[String],
     port: u16,
@@ -717,31 +799,12 @@ async fn try_direct(
     if port == 0 {
         return None;
     }
-    let mut attempts = JoinSet::new();
-    for address in addresses.iter().take(16) {
-        let Ok(ip) = address
-            .split('/')
-            .next()
-            .unwrap_or_default()
-            .parse::<IpAddr>()
-        else {
-            continue;
-        };
-        if ip.is_unspecified() || ip.is_multicast() {
-            continue;
-        }
-        let addr = SocketAddr::new(ip, port);
-        attempts.spawn(timeout(
-            DIRECT_TIMEOUT,
-            dial(addr, Some(fingerprint), route),
-        ));
-    }
-    while let Some(result) = attempts.join_next().await {
-        if let Ok(Ok(Ok(connection))) = result {
-            return Some(connection);
-        }
-    }
-    None
+    let candidates: Vec<_> = addresses
+        .iter()
+        .take(16)
+        .filter_map(|address| parse_usable_ip(address).map(|ip| (SocketAddr::new(ip, port), route, 0)))
+        .collect();
+    try_direct_candidates(&candidates, fingerprint).await
 }
 
 pub async fn connect_direct(
@@ -1131,5 +1194,40 @@ impl ServerCertVerifier for PinnedCertificate {
         self.provider
             .signature_verification_algorithms
             .supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod route_candidate_tests {
+    use super::*;
+    use miryn_proto::PlatformKind;
+
+    #[test]
+    fn collects_and_deduplicates_lan_mesh_and_public_ipv6_candidates() {
+        let record = DeviceRecord {
+            device_id: "123456789".into(),
+            name: "test".into(),
+            platform: PlatformKind::Windows,
+            os_detail: "Windows".into(),
+            status: DeviceStatus::Online,
+            lan_ips: vec!["192.168.1.10".into(), "2409:8a00::1".into(), "0.0.0.0".into()],
+            mesh_ips: vec!["10.144.0.2/24".into(), "192.168.1.10".into()],
+            public_addr: Some("[2409:8a00::2]:14435".into()),
+            mac_address: None,
+            quic_port: 14435,
+            ssh_enabled: true,
+            vdd_supported: true,
+            link_quality: None,
+            last_seen_at: chrono::Utc::now(),
+        };
+        let candidates = collect_direct_candidates(&record);
+        assert_eq!(candidates.len(), 4);
+        assert_eq!(candidates[0], ("192.168.1.10:14435".parse().unwrap(), Route::Direct, 0));
+        assert_eq!(candidates[1], ("[2409:8a00::1]:14435".parse().unwrap(), Route::Ipv6Direct, 0));
+        assert_eq!(
+            candidates[2],
+            ("10.144.0.2:14435".parse().unwrap(), Route::Mesh(MeshKind::EasyTier), 45)
+        );
+        assert_eq!(candidates[3], ("[2409:8a00::2]:14435".parse().unwrap(), Route::Ipv6Direct, 60));
     }
 }

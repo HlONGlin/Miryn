@@ -75,7 +75,11 @@ impl MtuController {
             .initial_mtu(self.quic_mtu())
             .mtu_discovery_config((!self.mesh).then_some(discovery))
             .datagram_receive_buffer_size(Some(1024 * 1024))
-            .keep_alive_interval(Some(Duration::from_secs(5)));
+            .keep_alive_interval(Some(Duration::from_secs(3)))
+            .max_idle_timeout(Some(
+                quinn::IdleTimeout::try_from(Duration::from_secs(15))
+                    .expect("15s fits in QUIC idle timeout"),
+            ));
         Arc::new(config)
     }
 

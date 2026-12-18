@@ -10,8 +10,8 @@ import { touchFeedback } from '../lib/useMobileDesktopInput';
 export type View = 'devices' | 'desktop' | 'ssh' | 'nodes' | 'settings' | 'quick' | 'host';
 export type NodeTab = "connection" | "deploy" | "ecosystem";
 type SessionType = 'desktop' | 'ssh';
-export type Session = { type: SessionType; device: Device; bridgeOptions?: BridgeConnectOptions; viewOnly?: boolean };
-export type BridgePrompt = { input: string; device?: Device; type?: SessionType; savedDeviceId?: string };
+export type Session = { sessionId?: string; type: SessionType; device: Device; bridgeOptions?: BridgeConnectOptions; viewOnly?: boolean };
+export type BridgePrompt = { useSavedKey?: boolean; viewOnly?: boolean; route?: BridgeConnectOptions['bridgeMode']; auth?: BridgeConnectOptions['authMode']; input: string; device?: Device; type?: SessionType; savedDeviceId?: string };
 interface Store {
   theme: 'light' | 'dark'; chrome: Chrome; activeView: View; sidebarOpen: boolean;
   toggleTheme: () => void;
@@ -28,6 +28,10 @@ interface Store {
   activeSession: Session | null; sessionPending: boolean; optionsPending: boolean;
   eco: Eco; prefs: Prefs; rdOpts: DesktopOptions; telemetry: Telemetry | null;
   cmdOpen: boolean; drawerOpen: boolean; toast: string; waking: Record<string, string>;
+  pendingDesktop: { id: string; ended?: string } | null;
+  retryDesktop: BridgePrompt | null;
+  desktopEnded: (id: string, reason: string) => void;
+  applyLock: (state: LockState) => void;
   lockState: LockState;
   refreshLockState: () => Promise<void>;
   lockApp: () => Promise<void>;
@@ -99,19 +103,31 @@ export const useMirynStore = create<Store>((set, get) => ({
   eco: { tailscale: !isNative, zerotier: false, netbird: false, wireguard: false },
   prefs: defaultPrefs, rdOpts: initialOptions, telemetry: null,
   cmdOpen: false, drawerOpen: false, toast: '', waking: {},
-  lockState: { locked: false, hasPin: false, autoLockMinutes: 5 },
+  pendingDesktop: null, retryDesktop: null,
+  applyLock(lockState) {
+    if (lockState.locked) {
+      set({ lockState, cmdOpen: false, drawerOpen: false, keyboardLocked: false,
+        bridgePrompt: null, retryDesktop: null, accessKey: '', apiToken: '', tempPassword: '' });
+    } else {
+      set({ lockState });
+    }
+  },
+  lockState: { locked: isNative, hasPin: false, autoLockMinutes: 5 },
   async refreshLockState() {
-    try { set({ lockState: await bridge.getLockState() }); }
-    catch { /* ignore on older backends */ }
+    const previous = get().lockState;
+    try {
+      const status = await bridge.getLockState();
+      if (get().lockState === previous) get().applyLock(status);
+    } catch (error) { get().notify(errorText(error)); }
   },
   async lockApp() {
     const lockState = await bridge.lockApp();
-    set({ lockState, cmdOpen: false, drawerOpen: false, accessKey: '', apiToken: '', tempPassword: '' });
+    get().applyLock(lockState);
   },
   async unlockApp(pin) {
     const ok = await bridge.unlockApp(pin);
     if (ok) {
-      set(({ lockState }) => ({ lockState: { ...lockState, locked: false } }));
+      await get().refreshLockState();
       void get().refresh();
     }
     return ok;
@@ -124,10 +140,12 @@ export const useMirynStore = create<Store>((set, get) => ({
   },
   async bootstrap() {
     try {
-      const [boot, lockState] = await Promise.all([bridge.bootstrap(), bridge.getLockState().catch(() => ({ locked: false, hasPin: false, autoLockMinutes: 5 }))]);
+      const [boot] = await Promise.all([bridge.bootstrap(), get().refreshLockState()]);
+      const lockState = get().lockState;
       set({
         chrome: boot.platform === 'windows' ? 'windows' : 'linux',
-        ...connectionState(boot), localDeviceCode: boot.localDeviceCode, prefs: boot.prefs, lockState,
+        ...connectionState(boot), localDeviceCode: boot.localDeviceCode, prefs: boot.prefs,
+        ...(lockState.locked ? { accessKey: '', apiToken: '', tempPassword: '' } : {}),
       });
     } catch (error) { get().notify(errorText(error)); }
   },
@@ -256,15 +274,30 @@ export const useMirynStore = create<Store>((set, get) => ({
       set({ bridgePrompt: prompt, connectionError: '', cmdOpen: false, drawerOpen: false, keyboardLocked: false });
     }
   },
+  desktopEnded(id, reason) {
+    const { pendingDesktop, activeSession, sessionPending, lockState } = get();
+    if (pendingDesktop?.id === id) {
+      set({ pendingDesktop: { id, ended: reason } });
+      return;
+    }
+    if (activeSession?.sessionId !== id || activeSession.type !== 'desktop' || sessionPending) return;
+    const retry = lockState.locked ? null : get().retryDesktop;
+    void get().disconnect(reason).then(() => {
+      if (retry && !get().activeSession && !get().lockState.locked && !get().bridgePrompt) {
+        set({ retryDesktop: retry });
+      }
+    });
+  },
   async startSession(session) {
-    if (get().sessionPending) return;
+    if (get().sessionPending || get().lockState.locked) return;
     const existing = get().activeSession;
     const { type, device, bridgeOptions } = session;
     if (!bridgeOptions && existing?.device.id === device.id && existing.type === type) {
       get().navigate(type);
       return;
     }
-    set({ sessionPending: true, connectionError: '', keyboardLocked: false });
+    const prompt = get().bridgePrompt;
+    set({ sessionPending: true, connectionError: '', keyboardLocked: false, retryDesktop: null });
     try {
       const { prefs } = get();
       const rdOpts = { ...initialOptions, sharp444: prefs.yuv444, vdd: prefs.vdd };
@@ -276,11 +309,25 @@ export const useMirynStore = create<Store>((set, get) => ({
         set({ activeSession: session });
         return;
       }
-      const telemetry = await bridge.startDesktop(device, rdOpts, bridgeOptions, !!session.viewOnly);
-      set({ activeSession: { type, device, viewOnly: !!session.viewOnly }, telemetry, rdOpts, activeView: type, sidebarOpen: false, bridgePrompt: null, sessionPending: false });
+      const sessionId = crypto.randomUUID();
+      set({ pendingDesktop: { id: sessionId } });
+      const telemetry = await bridge.startDesktop(sessionId, device, rdOpts, bridgeOptions, !!session.viewOnly);
+      const ended = get().pendingDesktop?.ended;
+      if (ended || get().lockState.locked) {
+        await bridge.stopDesktop();
+        throw Error(ended ?? '桌面已锁定');
+      }
+      const retryDesktop: BridgePrompt | null = prompt && bridgeOptions
+        ? {
+          ...prompt, type, device, viewOnly: session.viewOnly, route: bridgeOptions.bridgeMode, auth: bridgeOptions.authMode,
+          useSavedKey: bridgeOptions.authMode === 'password' && bridgeOptions.targetServerUrl === get().serverUrl &&
+            !!get().accessKey && bridgeOptions.password === get().accessKey,
+        }
+        : null;
+      set({ pendingDesktop: null, retryDesktop, activeSession: { sessionId, type, device, viewOnly: !!session.viewOnly }, telemetry, rdOpts, activeView: type, sidebarOpen: false, bridgePrompt: null, sessionPending: false });
     } catch (error) {
       const message = errorText(error);
-      set({ connectionError: message, sessionPending: false });
+      set({ pendingDesktop: null, connectionError: message, sessionPending: false });
       if (!get().bridgePrompt) get().notify(message);
     }
   },
@@ -296,7 +343,7 @@ export const useMirynStore = create<Store>((set, get) => ({
   async disconnect(reason) {
     const session = get().activeSession;
     if (!session || get().sessionPending) return;
-    set({ sessionPending: true });
+    set({ sessionPending: true, retryDesktop: null });
     try {
       if (session.type === 'desktop') await bridge.stopDesktop();
       set(({ activeView }) => ({

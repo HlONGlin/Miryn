@@ -1,6 +1,7 @@
 //! Miryn cross-platform screen capture, encoding, input injection, VDD, and WOL.
 
 pub mod capture;
+pub mod desktop_state;
 pub mod encoder;
 pub mod input;
 #[cfg(any(target_os = "windows", test))]

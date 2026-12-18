@@ -183,6 +183,7 @@ impl Snapshot {
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DesktopEvent<T> {
+    pub session_id: String,
     pub device_id: String,
     pub value: T,
 }
@@ -206,9 +207,14 @@ pub struct RemoteDesktop {
 }
 
 impl RemoteDesktop {
+    pub(crate) fn is_finished(&self) -> bool {
+        self.task.inner().is_finished()
+    }
+
     pub async fn start(
         app: AppHandle,
         connection: RemoteConnection,
+        session_id: String,
         device_id: String,
         sharp_444: bool,
         vdd: bool,
@@ -285,6 +291,13 @@ impl RemoteDesktop {
                                 let now = Instant::now();
                                 let fps = record_frame(&mut arrivals, now);
                                 let snapshot = Arc::new(Snapshot::new(frame, route, latency, fps));
+                                if let Some(state) = app.try_state::<crate::state::AppState>() {
+                                    if state.system_locked.load(Ordering::Acquire) || state.client_lock.is_locked().await {
+                                        // Keep option acknowledgements current without publishing frames to webviews.
+                                        latest.send_replace(snapshot);
+                                        continue;
+                                    }
+                                }
                                 let channel_active = {
                                     let mut delivery = publishing.lock().unwrap();
                                     latest.send_replace(snapshot.clone());
@@ -293,7 +306,7 @@ impl RemoteDesktop {
                                 };
                                 if !channel_active || telemetry_at.is_none_or(|last| now.duration_since(last) >= TELEMETRY_INTERVAL) {
                                     telemetry_at = Some(now);
-                                    desktop_event(&app, &target, "desktop-frame-ready", snapshot.telemetry.clone());
+                                    desktop_event(&app, &session_id, &target, "desktop-frame-ready", snapshot.telemetry.clone());
                                 }
                             }
                             HostDesktopMsg::Pong { echo_ms, .. } => {
@@ -302,7 +315,7 @@ impl RemoteDesktop {
                             HostDesktopMsg::Error(error) => bail!("{error}"),
                             HostDesktopMsg::Displays(items) => {
                                 display_cache.lock().unwrap().clone_from(&items);
-                                desktop_event(&app, &target, "remote-displays", items);
+                                desktop_event(&app, &session_id, &target, "remote-displays", items);
                             }
                             HostDesktopMsg::VirtualDisplayReady(info) => {
                                 remember_display(&mut display_cache.lock().unwrap(), info.clone());
@@ -313,7 +326,7 @@ impl RemoteDesktop {
                             HostDesktopMsg::Clipboard(text) => {
                                 if let Some(state) = app.try_state::<crate::state::AppState>() {
                                     if !state.is_locked().await {
-                                        desktop_event(&app, &target, "remote-clipboard", text);
+                                        desktop_event(&app, &session_id, &target, "remote-clipboard", text);
                                     }
                                 }
                             }
@@ -324,7 +337,7 @@ impl RemoteDesktop {
             ready_reply.lock().unwrap().take();
             if let Err(error) = result {
                 tracing::debug!(%error, "remote desktop stream ended");
-                desktop_event(&app, &target, "desktop-session-ended", error.to_string());
+                desktop_event(&app, &session_id, &target, "desktop-session-ended", error.to_string());
             }
         });
         let audio_enabled = Arc::new(AtomicBool::new(true));
@@ -688,11 +701,13 @@ async fn send_mic(
 
 pub(crate) fn desktop_event<T: Clone + Serialize>(
     app: &AppHandle,
+    session_id: &str,
     device_id: &str,
     name: &str,
     value: T,
 ) {
     let event = DesktopEvent {
+        session_id: session_id.into(),
         device_id: device_id.into(),
         value,
     };
@@ -705,6 +720,19 @@ pub(crate) fn desktop_event<T: Clone + Serialize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_event_identifies_the_session_and_device() {
+        let event = DesktopEvent {
+            session_id: "session".into(),
+            device_id: "peer".into(),
+            value: "ended",
+        };
+        assert_eq!(
+            serde_json::to_value(event).unwrap(),
+            serde_json::json!({"sessionId": "session", "deviceId": "peer", "value": "ended"})
+        );
+    }
 
     #[test]
     fn frame_rate_counts_all_arrivals_in_the_last_second() {

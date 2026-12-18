@@ -51,6 +51,9 @@ impl DesktopInput {
         #[cfg(target_os = "windows")]
         {
             use miryn_media::input::InputInjector;
+            if miryn_media::desktop_state::is_desktop_locked() {
+                return Ok(());
+            }
             if self.display.output.is_some() {
                 if let InputEvent::MouseMove { x, y, normalized } = *event {
                     let (x, y) = self.display.pointer_position(x, y, normalized);

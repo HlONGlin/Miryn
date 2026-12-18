@@ -31,6 +31,11 @@ impl Database {
         sqlx::raw_sql(include_str!("../migrations/0001_init.sql"))
             .execute(&mut *transaction)
             .await?;
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS relay_sessions_expiry ON relay_sessions(expires_at)",
+        )
+        .execute(&mut *transaction)
+        .await?;
         transaction.commit().await?;
         Ok(Self { pool })
     }
@@ -171,6 +176,28 @@ impl Database {
         Ok(())
     }
 
+    pub(crate) async fn check_ready(&self) -> Result<()> {
+        // Read the application schema, not just a constant from a pooled connection.
+        sqlx::query("SELECT device_id FROM devices LIMIT 1")
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn prune_relay_sessions(&self, cutoff: DateTime<Utc>, batch: u32) -> Result<u64> {
+        anyhow::ensure!((1..=10000).contains(&batch), "invalid relay cleanup batch");
+        let result = sqlx::query(
+            "DELETE FROM relay_sessions WHERE rowid IN (
+                SELECT rowid FROM relay_sessions WHERE expires_at < ? ORDER BY expires_at LIMIT ?
+            )",
+        )
+        .bind(timestamp(cutoff.min(Utc::now())))
+        .bind(batch)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
     pub async fn mark_stale_devices_offline(&self, timeout_secs: i64) -> Result<u64> {
         let cutoff = TimeDelta::try_seconds(timeout_secs)
             .and_then(|timeout| Utc::now().checked_sub_signed(timeout))
@@ -237,4 +264,47 @@ fn decode_device(row: SqliteRow) -> Result<DeviceRecord> {
         link_quality: link_quality.map(serde_json::from_str).transpose()?,
         last_seen_at: row.try_get::<&str, _>("last_seen_at")?.parse()?,
     })
+}
+
+#[cfg(test)]
+mod maintenance_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn retention_is_bounded_and_excludes_boundary_and_unexpired_rows() -> Result<()> {
+        let db = Database::connect_in_memory().await?;
+        db.check_ready().await?;
+        let cutoff = Utc::now() - TimeDelta::days(7);
+        for days in [-2, -1, 0, 1, 10] {
+            db.record_relay_session(
+                &days.to_string(),
+                "a",
+                "b",
+                cutoff - TimeDelta::days(3),
+                cutoff + TimeDelta::days(days),
+            )
+            .await?;
+        }
+        assert_eq!(db.prune_relay_sessions(cutoff, 1).await?, 1);
+        assert_eq!(db.prune_relay_sessions(cutoff, 500).await?, 1);
+        assert_eq!(db.prune_relay_sessions(cutoff, 500).await?, 0);
+        let ids: Vec<String> =
+            sqlx::query_scalar("SELECT session_id FROM relay_sessions ORDER BY expires_at")
+                .fetch_all(&db.pool)
+                .await?;
+        assert_eq!(ids, ["0", "1", "10"]);
+        assert!(db.prune_relay_sessions(cutoff, 0).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn closed_pool_reports_unavailable() -> Result<()> {
+        let db = Database::connect_in_memory().await?;
+        db.pool.close().await;
+        assert_eq!(
+            crate::http_api::readiness(&db).await.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        Ok(())
+    }
 }

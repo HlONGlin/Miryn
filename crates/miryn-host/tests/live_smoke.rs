@@ -645,3 +645,427 @@ async fn live_field_test_serverless_lan_direct_and_public_room() -> Result<()> {
     println!("\n=== ALL LIVE SERVERLESS TESTS PASSED ===");
     Ok(())
 }
+
+async fn wait_for_sync_file(dir: &std::path::Path, name: &str, max_wait: Duration) -> Result<()> {
+    let path = dir.join(name);
+    let deadline = tokio::time::Instant::now() + max_wait;
+    while tokio::time::Instant::now() < deadline {
+        if path.exists() {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    anyhow::bail!("timed out waiting for sync file {}", path.display());
+}
+
+fn write_sync_file(dir: &std::path::Path, name: &str, content: &str) -> Result<()> {
+    fs::write(dir.join(name), content)?;
+    Ok(())
+}
+
+fn save_live_frame(dir: &std::path::Path, stem: &str, pixels: &FramePixels) -> Result<String> {
+    match pixels {
+        FramePixels::Jpeg(bytes) => {
+            let path = dir.join(format!("{stem}.jpg"));
+            fs::write(&path, bytes)?;
+            Ok(format!("Jpeg({} bytes) -> {}", bytes.len(), path.display()))
+        }
+        FramePixels::H264 {
+            data, keyframe, ..
+        } => {
+            let path = dir.join(format!("{stem}.h264"));
+            fs::write(&path, data)?;
+            Ok(format!(
+                "H264({} bytes, keyframe={keyframe}) -> {}",
+                data.len(),
+                path.display()
+            ))
+        }
+        FramePixels::Black => Ok("Black".into()),
+        FramePixels::Rgba(bytes) => Ok(format!("Rgba({} bytes)", bytes.len())),
+    }
+}
+
+#[tokio::test]
+#[ignore = "Requires live Win10-Test VM and local miryn-server (run with --ignored --nocapture)"]
+async fn vm_lock_and_reconnect_e2e() -> Result<()> {
+    use miryn_proto::MouseButton;
+    use std::path::PathBuf;
+
+    let server =
+        env::var("MIRYN_LIVE_SERVER").unwrap_or_else(|_| "http://192.168.1.3:18787".into());
+    let target_id = env::var("MIRYN_LIVE_TARGET_ID").unwrap_or_else(|_| "700001001".into());
+    let access_key =
+        env::var("MIRYN_LIVE_ACCESS_KEY").unwrap_or_else(|_| "vm-test-key-2026".into());
+    let sync_dir = PathBuf::from(env::var("MIRYN_VM_SYNC_DIR")?);
+    fs::create_dir_all(&sync_dir)?;
+    let http = reqwest::Client::new();
+
+    // =========================================================================
+    // PHASE 1: Normal Connect + Real DXGI Capture + Remote Mouse/Keyboard Input
+    // =========================================================================
+    println!("[PHASE 1] Connecting to VM host {target_id} via {server}...");
+    let conn1 = connect_remote(&http, &server, "800001001", &target_id, &access_key).await?;
+    println!("[PHASE 1] Connected via route {:?}", conn1.route);
+    let (mut send1, mut recv1) = conn1.open_stream(STREAM_TAG_DESKTOP, 1).await?;
+    write_frame(
+        &mut send1,
+        &ClientDesktopMsg::Start {
+            sharp_444: true,
+            vdd: false,
+        },
+    )
+    .await?;
+
+    let frame1 = loop {
+        let msg: HostDesktopMsg = timeout(Duration::from_secs(10), read_frame(&mut recv1))
+            .await
+            .context("phase1 waiting for first live VM frame")??;
+        if let HostDesktopMsg::Frame(f) = msg {
+            if matches!(f.pixels, FramePixels::Rgba(_)) {
+                anyhow::bail!("unexpected MockCapturer RGBA frame on real Windows VM!");
+            }
+            if matches!(f.pixels, FramePixels::Jpeg(_) | FramePixels::H264 { .. }) {
+                break f;
+            }
+        }
+    };
+    let saved1 = save_live_frame(&sync_dir, "phase1_live_frame", &frame1.pixels)?;
+    println!(
+        "[PHASE 1] Real frame #{}: {}x{} ({saved1})",
+        frame1.frame_id, frame1.width, frame1.height
+    );
+
+    // Move cursor to center of VM desktop (512, 384 on 1024x768), click, and type MIRYNOK
+    write_frame(
+        &mut send1,
+        &ClientDesktopMsg::Input(InputEvent::MouseMove {
+            x: 32768,
+            y: 32768,
+            normalized: true,
+        }),
+    )
+    .await?;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    write_frame(
+        &mut send1,
+        &ClientDesktopMsg::Input(InputEvent::MouseButton {
+            button: MouseButton::Left,
+            pressed: true,
+        }),
+    )
+    .await?;
+    write_frame(
+        &mut send1,
+        &ClientDesktopMsg::Input(InputEvent::MouseButton {
+            button: MouseButton::Left,
+            pressed: false,
+        }),
+    )
+    .await?;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    for code in ["KeyM", "KeyI", "KeyR", "KeyY", "KeyN", "KeyO", "KeyK"] {
+        write_frame(
+            &mut send1,
+            &ClientDesktopMsg::Input(InputEvent::Key {
+                code: code.into(),
+                pressed: true,
+                ctrl: false,
+                alt: false,
+                shift: true,
+                meta: false,
+            }),
+        )
+        .await?;
+        write_frame(
+            &mut send1,
+            &ClientDesktopMsg::Input(InputEvent::Key {
+                code: code.into(),
+                pressed: false,
+                ctrl: false,
+                alt: false,
+                shift: true,
+                meta: false,
+            }),
+        )
+        .await?;
+        tokio::time::sleep(Duration::from_millis(35)).await;
+    }
+    println!("[PHASE 1] Sent MouseMove(32768,32768) + Click + Keys(MIRYNOK)");
+    write_sync_file(&sync_dir, "phase1_done.txt", "ok")?;
+
+    // =========================================================================
+    // PHASE 2: Mid-Session Windows Lock (Win+L) -> Black Placeholder + Blocked Input
+    // =========================================================================
+    println!("[PHASE 2] Waiting for orchestrator to lock VM (Win+L)...");
+    wait_for_sync_file(&sync_dir, "trigger_lock_done.txt", Duration::from_secs(60)).await?;
+    let lock_t0 = tokio::time::Instant::now();
+    let black_frame = timeout(Duration::from_secs(6), async {
+        loop {
+            let msg: HostDesktopMsg = read_frame(&mut recv1).await?;
+            if let HostDesktopMsg::Frame(f) = msg {
+                match f.pixels {
+                    FramePixels::Rgba(_) => {
+                        anyhow::bail!("BUG: MockCapturer RGBA frame received during Windows lock!")
+                    }
+                    FramePixels::Black => return Ok::<_, anyhow::Error>(f),
+                    _ => {}
+                }
+            }
+        }
+    })
+    .await
+    .context("phase2 waiting for FramePixels::Black after Win+L")??;
+    println!(
+        "[PHASE 2] Received FramePixels::Black (frame #{}) in {}ms after lock!",
+        black_frame.frame_id,
+        lock_t0.elapsed().as_millis()
+    );
+
+    // Attempt input injection and options update while VM is locked
+    write_frame(
+        &mut send1,
+        &ClientDesktopMsg::Input(InputEvent::MouseMove {
+            x: 10000,
+            y: 10000,
+            normalized: true,
+        }),
+    )
+    .await?;
+    write_frame(
+        &mut send1,
+        &ClientDesktopMsg::Input(InputEvent::MouseButton {
+            button: MouseButton::Left,
+            pressed: true,
+        }),
+    )
+    .await?;
+    write_frame(
+        &mut send1,
+        &ClientDesktopMsg::Input(InputEvent::MouseButton {
+            button: MouseButton::Left,
+            pressed: false,
+        }),
+    )
+    .await?;
+    for code in ["Space", "Enter", "KeyA"] {
+        write_frame(
+            &mut send1,
+            &ClientDesktopMsg::Input(InputEvent::Key {
+                code: code.into(),
+                pressed: true,
+                ctrl: false,
+                alt: false,
+                shift: false,
+                meta: false,
+            }),
+        )
+        .await?;
+        write_frame(
+            &mut send1,
+            &ClientDesktopMsg::Input(InputEvent::Key {
+                code: code.into(),
+                pressed: false,
+                ctrl: false,
+                alt: false,
+                shift: false,
+                meta: false,
+            }),
+        )
+        .await?;
+    }
+    write_frame(
+        &mut send1,
+        &ClientDesktopMsg::SetOptions(DesktopOptions {
+            sharp_444: true,
+            vdd: false,
+            privacy_curtain: false,
+        }),
+    )
+    .await?;
+    let ack_black = timeout(Duration::from_secs(4), async {
+        loop {
+            let msg: HostDesktopMsg = read_frame(&mut recv1).await?;
+            if let HostDesktopMsg::Frame(f) = msg {
+                if matches!(f.pixels, FramePixels::Rgba(_)) {
+                    anyhow::bail!("BUG: MockCapturer RGBA frame received after SetOptions while locked!");
+                }
+                if matches!(f.pixels, FramePixels::Black) {
+                    return Ok::<_, anyhow::Error>(f);
+                }
+                anyhow::bail!(
+                    "BUG: Non-black frame {:?} leaked while VM is locked!",
+                    std::mem::discriminant(&f.pixels)
+                );
+            }
+        }
+    })
+    .await
+    .context("phase2 waiting for Black keepalive after SetOptions while locked")??;
+    println!(
+        "[PHASE 2] Options responsive while locked, confirmed FramePixels::Black (frame #{})",
+        ack_black.frame_id
+    );
+    write_sync_file(&sync_dir, "phase2_done.txt", "ok")?;
+    drop(send1);
+    drop(recv1);
+    conn1.close();
+
+    // =========================================================================
+    // PHASE 3: Fresh Connection While VM Is ALREADY Locked
+    // =========================================================================
+    wait_for_sync_file(&sync_dir, "trigger_phase3.txt", Duration::from_secs(60)).await?;
+    println!("[PHASE 3] Opening brand-new connection while VM is ALREADY locked...");
+    let conn3 = connect_remote(&http, &server, "800001001", &target_id, &access_key).await?;
+    let (mut send3, mut recv3) = conn3.open_stream(STREAM_TAG_DESKTOP, 1).await?;
+    write_frame(
+        &mut send3,
+        &ClientDesktopMsg::Start {
+            sharp_444: true,
+            vdd: false,
+        },
+    )
+    .await?;
+    let first_locked = timeout(Duration::from_secs(5), async {
+        loop {
+            let msg: HostDesktopMsg = read_frame(&mut recv3).await?;
+            if let HostDesktopMsg::Frame(f) = msg {
+                return Ok::<_, anyhow::Error>(f);
+            }
+        }
+    })
+    .await
+    .context("phase3 waiting for first frame while locked")??;
+    anyhow::ensure!(
+        matches!(first_locked.pixels, FramePixels::Black),
+        "BUG: expected FramePixels::Black on connect-while-locked, got {:?}",
+        std::mem::discriminant(&first_locked.pixels)
+    );
+    println!(
+        "[PHASE 3] Fresh connect-while-locked cleanly received FramePixels::Black (frame #{})",
+        first_locked.frame_id
+    );
+    write_sync_file(&sync_dir, "phase3_done.txt", "ok")?;
+
+    // =========================================================================
+    // PHASE 4: Unlock Recovery on Existing Open Desktop Stream
+    // =========================================================================
+    println!("[PHASE 4] Waiting for orchestrator to unlock VM...");
+    wait_for_sync_file(&sync_dir, "trigger_unlock_done.txt", Duration::from_secs(60)).await?;
+    let unlock_t0 = tokio::time::Instant::now();
+    let resumed_frame = timeout(Duration::from_secs(10), async {
+        loop {
+            let msg: HostDesktopMsg = read_frame(&mut recv3).await?;
+            if let HostDesktopMsg::Frame(f) = msg {
+                if matches!(f.pixels, FramePixels::Rgba(_)) {
+                    anyhow::bail!("BUG: MockCapturer RGBA frame received after unlock!");
+                }
+                if matches!(f.pixels, FramePixels::Jpeg(_) | FramePixels::H264 { .. }) {
+                    return Ok::<_, anyhow::Error>(f);
+                }
+            }
+        }
+    })
+    .await
+    .context("phase4 waiting for real desktop frame after Windows unlock")??;
+    let saved4 = save_live_frame(&sync_dir, "phase4_unlocked_frame", &resumed_frame.pixels)?;
+    println!(
+        "[PHASE 4] Auto-recovered real frame #{} ({}x{}, {saved4}) in {}ms after unlock!",
+        resumed_frame.frame_id,
+        resumed_frame.width,
+        resumed_frame.height,
+        unlock_t0.elapsed().as_millis()
+    );
+    // Verify post-unlock mouse control resumes (move to 256, 192 on 1024x768)
+    write_frame(
+        &mut send3,
+        &ClientDesktopMsg::Input(InputEvent::MouseMove {
+            x: 16384,
+            y: 16384,
+            normalized: true,
+        }),
+    )
+    .await?;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    write_sync_file(&sync_dir, "phase4_done.txt", "ok")?;
+    drop(send3);
+    drop(recv3);
+    conn3.close();
+
+    // =========================================================================
+    // PHASE 5: Rapid Disconnect & Reconnect (x3 back-to-back, 0ms delay)
+    // =========================================================================
+    println!("[PHASE 5] Testing 3x rapid back-to-back reconnects (0ms delay)...");
+    for round in 1..=3 {
+        let t0 = tokio::time::Instant::now();
+        let conn = connect_remote(&http, &server, "800001001", &target_id, &access_key).await?;
+        let (mut send, mut recv) = conn.open_stream(STREAM_TAG_DESKTOP, 1).await?;
+        write_frame(
+            &mut send,
+            &ClientDesktopMsg::Start {
+                sharp_444: true,
+                vdd: false,
+            },
+        )
+        .await?;
+        let frame = timeout(Duration::from_secs(6), async {
+            loop {
+                let msg: HostDesktopMsg = read_frame(&mut recv).await?;
+                if let HostDesktopMsg::Frame(f) = msg {
+                    if matches!(f.pixels, FramePixels::Jpeg(_) | FramePixels::H264 { .. }) {
+                        return Ok::<_, anyhow::Error>(f);
+                    }
+                }
+            }
+        })
+        .await
+        .with_context(|| format!("phase5 rapid reconnect round {round} failed"))??;
+        println!(
+            "[PHASE 5] Rapid reconnect #{round} OK in {}ms (frame #{}, {}x{})",
+            t0.elapsed().as_millis(),
+            frame.frame_id,
+            frame.width,
+            frame.height
+        );
+        drop(send);
+        drop(recv);
+        conn.close();
+    }
+    write_sync_file(&sync_dir, "phase5_done.txt", "ok")?;
+    println!("=== ALL VM LOCK & RECONNECT E2E PHASES PASSED ===");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Requires live VM miryn-desktop instance (run with --ignored --nocapture)"]
+async fn vm_approval_probe() -> Result<()> {
+    let server =
+        env::var("MIRYN_LIVE_SERVER").unwrap_or_else(|_| "http://192.168.1.3:18787".into());
+    let target_id = env::var("MIRYN_LIVE_TARGET_ID")?;
+    let http = reqwest::Client::new();
+    let t0 = tokio::time::Instant::now();
+    let result = connect_with_bridge(BridgeConnectParams {
+        http: &http,
+        server_url: &server,
+        client_id: "800001002",
+        target_code: &target_id,
+        api_token: None,
+        mode: BridgeMode::Auto,
+        auth: ClientAuthCredential::RequestApproval {
+            caller_name: "Host-Verifier".into(),
+        },
+        target_addrs: Vec::new(),
+    })
+    .await;
+    let elapsed_ms = t0.elapsed().as_millis();
+    match result {
+        Ok(conn) => {
+            println!("APPROVAL_ACCEPTED elapsed_ms={elapsed_ms} route={:?}", conn.route);
+            conn.close();
+        }
+        Err(error) => {
+            println!("APPROVAL_REJECTED elapsed_ms={elapsed_ms} error={error:#}");
+        }
+    }
+    Ok(())
+}

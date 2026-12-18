@@ -413,7 +413,9 @@ async fn authenticates_control_plane_and_wakes_pending_relay() -> Result<()> {
             bridge: Default::default(),
         };
         let notifiers = state.relay_notifiers.clone();
-        let http = tokio::spawn(async move { axum::serve(listener, build_router(state)).await });
+        let relay = QuicRelayServer::bind(state.config.quic_bind, signer.clone())?;
+        let router = miryn_server::http_api::build_router_with_relay(state, relay);
+        let http = tokio::spawn(async move { axum::serve(listener, router).await });
         let _stop = AbortOnDrop(http.abort_handle());
         let path = "/api/v1/devices";
         assert_eq!(request::<Value>(addr, "GET", path, &[]).await?.0, 401);
@@ -434,6 +436,13 @@ async fn authenticates_control_plane_and_wakes_pending_relay() -> Result<()> {
             200
         );
         assert_eq!(get::<Value>(addr, "/health").await?["ok"], true);
+        assert_eq!(get::<Value>(addr, "/ready").await?["ok"], true);
+        let stats = "/api/v1/relay/stats";
+        assert_eq!(request::<Value>(addr, "GET", stats, &[]).await?.0, 401);
+        let (status, payload) =
+            request_with_token::<Value>(addr, "GET", stats, &[], Some(TOKEN)).await?;
+        assert_eq!(status, 200);
+        assert_eq!(payload, json!({"active_relays": 0, "forwarded_bytes": 0}));
 
         let registration = RegisterDeviceRequest {
             device_id: Some("842-910-335".into()),
@@ -609,6 +618,7 @@ async fn http_api_full_flow() -> Result<()> {
             .await
         });
 
+        assert_eq!(get::<Value>(addr, "/ready").await?, json!({"ok": true}));
         let health: Value = get(addr, "/health").await?;
         assert_eq!(health, json!({"ok": true, "node_name": config.node_name}));
 
@@ -818,6 +828,12 @@ async fn quic_relay_loopback() -> Result<()> {
         assert_eq!(client.read_datagram().await?.as_ref(), b"host datagram");
         assert_eq!(host.read_datagram().await?.as_ref(), b"client datagram");
 
+        let expected = b"host before pairing".len()
+            + b"client reply".len()
+            + 2 * (b"host stream".len() + b"client stream".len())
+            + b"host datagram".len()
+            + b"client datagram".len();
+        assert_eq!(relay.forwarded_bytes(), expected as u64);
         client.close(0u32.into(), b"test complete");
         host.closed().await;
         assert_eq!(relay.active_relays(), 0);

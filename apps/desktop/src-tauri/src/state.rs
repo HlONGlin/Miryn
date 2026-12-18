@@ -583,6 +583,7 @@ pub struct AppState {
     saved_devices: Mutex<Vec<SavedDeviceRecord>>,
     pub pty_sessions: Arc<Mutex<HashMap<String, PtyHandle>>>,
     pub desktop: Mutex<Option<ActiveDesktop>>,
+    pub(crate) system_locked: std::sync::atomic::AtomicBool,
     pub(crate) client_lock: ClientLock,
     pub(crate) lock_transition: Mutex<()>,
     pub(crate) tunnels: Mutex<TunnelManager>,
@@ -696,6 +697,7 @@ impl AppState {
             saved_devices: Mutex::new(saved_devices),
             pty_sessions: Arc::new(Mutex::new(HashMap::new())),
             desktop: Mutex::new(None),
+            system_locked: Default::default(),
             client_lock: ClientLock::load(data_dir)?,
             lock_transition: Mutex::new(()),
             tunnels: Mutex::new(TunnelManager::default()),
@@ -793,7 +795,9 @@ impl AppState {
     }
 
     pub(crate) async fn is_locked(&self) -> bool {
-        self.client_lock.is_locked().await
+        self.system_locked.load(std::sync::atomic::Ordering::Acquire)
+            || miryn_media::desktop_state::is_desktop_locked()
+            || self.client_lock.is_locked().await
     }
 
     pub(crate) async fn tunnel_connection(&self) -> Result<RemoteConnection> {

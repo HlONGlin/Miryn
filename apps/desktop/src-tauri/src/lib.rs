@@ -73,7 +73,7 @@ fn fit_initial_window(window: &WebviewWindow) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _ = tracing_subscriber::fmt::try_init();
-    let builder = tauri::Builder::default();
+    let builder = tauri::Builder::default().manage(commands::TransferRegistry::default());
     #[cfg(not(target_os = "android"))]
     let builder = builder
         .plugin(tauri_plugin_dialog::init())
@@ -103,6 +103,9 @@ pub fn run() {
             }
             let handle = app.handle().clone();
             instance.start(move |link| {
+                if miryn_media::desktop_state::is_desktop_locked() {
+                    return true;
+                }
                 if let Some(link) = link {
                     if let Ok(mut pending) = handle.state::<PendingLink>().0.lock() {
                         *pending = Some(link);
@@ -119,11 +122,13 @@ pub fn run() {
                 app.handle().clone(),
                 instance,
             )?);
+            #[cfg(windows)]
+            tauri::async_runtime::spawn(commands::watch_desktop_lock(app.handle().clone()));
             tray::install(app)?;
             let started_by_autostart = std::env::args()
                 .skip(1)
                 .any(|arg| arg == "--autostart");
-            if !started_by_autostart {
+            if !started_by_autostart && !miryn_media::desktop_state::is_desktop_locked() {
                 window.show()?;
             }
             let handle = app.handle().clone();
@@ -247,6 +252,9 @@ pub fn run() {
             commands::send_file_transfer,
             commands::send_file_from_disk,
             commands::pick_upload_file,
+            commands::cancel_file_transfer,
+            #[cfg(not(target_os = "android"))]
+            commands::pick_upload_files,
             #[cfg(target_os = "android")]
             commands::discard_upload_file,
             commands::get_file_transfer_dir,
