@@ -215,7 +215,7 @@ export function SettingsView() {
           <div className="setting-row" style={{"padding":0,"border":"none"}}>
             <div>
               <div className="setting-title">远程连接后自动锁屏（需本地解锁）</div>
-              <div className="setting-desc">参考 ToDesk 安全机制：建立远程桌面连接后自动锁定本机屏幕，须在本机解锁后才开放画面与键鼠操作；若系统锁屏受限，则自动切换为应用内本地确认/PIN 解锁</div>
+              <div className="setting-desc">默认关闭（与 ToDesk 默认连入即控一致）；开启后，远端建立桌面连接时自动锁定本机屏幕，须本机解锁后才开放画面与键鼠操作</div>
             </div>
             <Switch on={lockOnConnect} label="远程连接后自动锁屏" onClick={() => void toggleLockOnConnect()} />
           </div>

@@ -1687,6 +1687,51 @@ async fn host_capabilities_enforce_disabled_streams() -> Result<()> {
 }
 
 #[tokio::test]
+async fn tcp_ws_relay_desktop_input_and_fallback() -> Result<()> {
+    timeout(Duration::from_secs(20), async {
+        let fixture = Fixture::launch(Route::Relay).await?;
+        let http = reqwest::Client::new();
+        let conn = miryn_host::connection::connect_via_tcp_relay(
+            &http,
+            &fixture.base,
+            CLIENT_ID,
+            HOST_ID,
+            KEY,
+            Some(TOKEN),
+        )
+        .await?;
+        assert_eq!(conn.route, Route::TcpRelay);
+        assert!(
+            conn.host_certificate_sha256().is_some(),
+            "TCP/WS relay must preserve end-to-end pinned host TLS certificate"
+        );
+        desktop(&conn).await?;
+        conn.close();
+        timeout(Duration::from_secs(5), conn.wait_for_bridge_shutdown()).await?;
+
+        // Close UDP QUIC relay so UDP 14433 is unreachable -> ServerRelay must seamlessly fall back to TCP/WS relay!
+        fixture.relay.close();
+        let fallback = connect_with_bridge(BridgeConnectParams {
+            http: &http,
+            server_url: &fixture.base,
+            client_id: CLIENT_ID,
+            target_code: HOST_ID,
+            api_token: Some(TOKEN),
+            mode: BridgeMode::ServerRelay,
+            auth: password(KEY),
+            target_addrs: vec![],
+        })
+        .await?;
+        assert_eq!(fallback.route, Route::TcpRelay);
+        desktop(&fallback).await?;
+        fallback.close();
+        timeout(Duration::from_secs(5), fallback.wait_for_bridge_shutdown()).await?;
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
 async fn iroh_room_authenticates_over_offline_loopback() -> Result<()> {
     timeout(Duration::from_secs(45), iroh_roundtrip(true)).await?
 }

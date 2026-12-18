@@ -51,6 +51,7 @@ pub enum Route {
     Ipv6Direct,
     VirtualIp,
     Relay,
+    TcpRelay,
     EasyTierEphemeral,
     IrohP2P,
     Mesh(MeshKind),
@@ -64,6 +65,7 @@ impl Route {
             Self::Ipv6Direct => "IPv6 直连",
             Self::VirtualIp => "虚拟网直连",
             Self::Relay => "公网中继",
+            Self::TcpRelay => "TCP 中继",
             Self::EasyTierEphemeral => "EasyTier 临时桥接",
             Self::IrohP2P => "iroh P2P 免服直连",
             Self::Mesh(kind) => kind.display_name(),
@@ -77,6 +79,7 @@ impl Route {
             Self::Ipv6Direct => "Direct IPv6 QUIC",
             Self::VirtualIp => "Virtual IP QUIC",
             Self::Relay => "Server QUIC Relay",
+            Self::TcpRelay => "Server TCP/WS Relay",
             Self::EasyTierEphemeral => "EasyTier Ephemeral QUIC",
             Self::IrohP2P => "iroh P2P QUIC",
             Self::Mesh(kind) => kind.display_name(),
@@ -298,7 +301,22 @@ pub async fn connect_with_bridge_and_meshes(
         target,
     };
     if params.mode == BridgeMode::ServerRelay {
-        return control.relay(&params.auth).await;
+        return match control.relay_transport().await {
+            Ok((conn, id)) => {
+                authenticate(conn, client_id, target, &params.auth, Some(&id), None).await
+            }
+            Err(udp_err) => {
+                if let Ok(pin) =
+                    registered_fingerprint(params.http, &server, target, params.api_token).await
+                {
+                    if let Ok(conn) = control.tcp_relay_transport(pin).await {
+                        return authenticate(conn, client_id, target, &params.auth, None, None)
+                            .await;
+                    }
+                }
+                Err(udp_err)
+            }
+        };
     }
     let device: DeviceRecord = control.get(&format!("/api/v1/devices/{target}")).await?;
     ensure!(device.device_id == *target, "节点返回了其他设备的记录");
@@ -316,11 +334,18 @@ pub async fn connect_with_bridge_and_meshes(
             if device.quic_port != 0 && !device.lan_ips.is_empty() {
                 tokio::time::sleep(RELAY_START_DELAY).await;
             }
-            let (conn, id) = control.relay_transport().await?;
-            // The relay can accept a leg before the target joins. Wait for the
-            // target challenge while the direct routes remain in contention.
-            let handshake = ClientAuthHandshake::start(&conn.connection).await?;
-            Ok::<_, anyhow::Error>((conn, id, handshake))
+            match control.relay_transport().await {
+                Ok((conn, id)) => {
+                    // The relay can accept a leg before the target joins. Wait for the
+                    // target challenge while the direct routes remain in contention.
+                    let handshake = ClientAuthHandshake::start(&conn.connection).await?;
+                    Ok::<_, anyhow::Error>((conn, Some((id, handshake))))
+                }
+                Err(udp_err) => match control.tcp_relay_transport(pin).await {
+                    Ok(conn) => Ok((conn, None)),
+                    Err(_) => Err(udp_err),
+                },
+            }
         };
         let winner = {
             tokio::pin!(direct, relay);
@@ -329,12 +354,12 @@ pub async fn connect_with_bridge_and_meshes(
                 route = &mut direct => match route {
                     Some((conn, invite)) => (conn, None, invite),
                     None => {
-                        let (conn, id, handshake) = relay.await?;
-                        (conn, Some((id, handshake)), None)
+                        let (conn, relay_auth) = relay.await?;
+                        (conn, relay_auth, None)
                     }
                 },
                 route = &mut relay => match route {
-                    Ok((conn, id, handshake)) => (conn, Some((id, handshake)), None),
+                    Ok((conn, relay_auth)) => (conn, relay_auth, None),
                     Err(error) => {
                         let (conn, invite) = direct.await.ok_or(error)?;
                         (conn, None, invite)
@@ -551,6 +576,32 @@ impl ControlPlane<'_> {
         Ok((conn, ticket.session_id))
     }
 
+    async fn tcp_relay_transport(&self, pin: [u8; 32]) -> Result<RemoteConnection> {
+        #[derive(Deserialize)]
+        struct TcpRelayResp {
+            target_online: bool,
+            relay_ticket: Option<RelayTicket>,
+        }
+        let signal: TcpRelayResp = self
+            .post(
+                "/api/v1/signaling/relay-tcp",
+                &json!({
+                    "from_device_id": self.client,
+                    "to_device_id": self.target,
+                }),
+            )
+            .await?;
+        ensure!(signal.target_online, "目标设备已离线");
+        let ticket = signal.relay_ticket.context("节点未提供 TCP 中继凭据")?;
+        let (guard, local_addr) =
+            crate::ws_relay::connect_ws_client(self.server, &ticket).await?;
+        let mut conn = timeout(Duration::from_secs(6), dial(local_addr, Some(pin), Route::TcpRelay))
+            .await
+            .context("TCP 中继 QUIC 握手超时")??;
+        conn.retain_transport(guard);
+        Ok(conn)
+    }
+
     async fn ephemeral(
         &self,
         binary: &std::path::Path,
@@ -699,6 +750,37 @@ pub async fn connect_via_relay_ticket(
         target_id,
         &ClientAuthCredential::Password(access_key.into()),
         Some(&ticket.session_id),
+        None,
+    )
+    .await
+}
+
+pub async fn connect_via_tcp_relay(
+    http: &reqwest::Client,
+    server: &str,
+    client_id: &str,
+    target_id: &str,
+    access_key: &str,
+    api_token: Option<&str>,
+) -> Result<RemoteConnection> {
+    let server = parse_server_url(server)?;
+    let target = parse_target_code(target_id)?.device_id;
+    let client = parse_target_code(client_id)?.device_id;
+    let pin = registered_fingerprint(http, &server, &target, api_token).await?;
+    let control = ControlPlane {
+        http,
+        server: &server,
+        token: api_token,
+        client: &client,
+        target: &target,
+    };
+    let conn = control.tcp_relay_transport(pin).await?;
+    authenticate(
+        conn,
+        &client,
+        &target,
+        &ClientAuthCredential::Password(access_key.into()),
+        None,
         None,
     )
     .await

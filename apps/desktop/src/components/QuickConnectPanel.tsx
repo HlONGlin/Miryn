@@ -10,6 +10,7 @@ export function QuickConnectPanel({ mobile = false }: { mobile?: boolean }) {
     publicRoom, startPublicRoom, stopPublicRoom, rotatePublicRoom, hostRunning, devices, connect, notify, easytierNodePool, lastRoomEngine,
   } = useMirynStore();
   const [input, setInput] = useState('');
+  const [quickPassword, setQuickPassword] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
   const [clipboardMatch, setClipboardMatch] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
@@ -65,7 +66,16 @@ export function QuickConnectPanel({ mobile = false }: { mobile?: boolean }) {
       if (!detected || sessionPending) return;
       const local = detected.kind === 'device' && devices.find((device) => device.id === detected.id && device.source === 'local');
       if (local) connect(local, local.hasDesktop ? 'desktop' : 'ssh');
-      else openBridge({ input: detected.input });
+      else {
+        const inlinePassword = quickPassword.trim();
+        setQuickPassword('');
+        openBridge({
+          input: detected.input,
+          initialPassword: inlinePassword || undefined,
+          useSavedKey: !inlinePassword,
+          autoConnect: true,
+        });
+      }
     }}>
       {mobile ? <>
         <div className="android-quick-heading">
@@ -87,16 +97,26 @@ export function QuickConnectPanel({ mobile = false }: { mobile?: boolean }) {
         {clipboardMatch && mobileLabel && <p className="android-clipboard-hint" role="status">
           <ClipboardPaste size={15} /> 已从剪贴板识别{mobileLabel}
         </p>}
+        <div className="android-quick-slot">
+          <input type="password" aria-label="远端连接密码（选填）" value={quickPassword}
+            onChange={(event) => setQuickPassword(event.target.value)}
+            placeholder="连接密码（留空则使用已保存密钥或弹窗验证）" autoComplete="off" />
+        </div>
         <button type="submit" className="btn btn-primary android-quick-submit" disabled={!detected || sessionPending}>
-          {sessionPending ? <><span className="spinner" /> 正在连接…</> : <>立即发起连接 <ArrowRight size={17} /></>}
+          {sessionPending ? <><span className="spinner" /> 正在智能连接…</> : <>一键连接 <ArrowRight size={17} /></>}
         </button>
       </> : <>
-        <label className="credential-field">
+        <label className="credential-field quick-code-field">
           <input aria-label="智能快速直连地址" value={input} onChange={(event) => setInput(event.target.value)}
-            placeholder="IP、免服连接指令码、即时链接或设备码" spellCheck={false} autoComplete="off" />
+            placeholder="输入 9 位设备码、IP、房间码或链接" spellCheck={false} autoComplete="off" />
+        </label>
+        <label className="credential-field quick-pass-field">
+          <input type="password" aria-label="远端连接密码（选填）" value={quickPassword}
+            onChange={(event) => setQuickPassword(event.target.value)}
+            placeholder="访问密码（留空自动用已保存密钥）" autoComplete="off" />
         </label>
         {detected && <span className="bridge-badge" aria-live="polite">{targetLabel}</span>}
-        <button type="submit" className="btn btn-primary" disabled={!detected || sessionPending}>发起连接</button>
+        <button type="submit" className="btn btn-primary" disabled={!detected || sessionPending}>一键连接</button>
       </>}
     </form>
     <div className="quick-connect-status">

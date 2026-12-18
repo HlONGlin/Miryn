@@ -1580,6 +1580,15 @@ button:active:not(:disabled) {
 .bridge-body { display: grid; gap: 12px; overflow-y: auto; padding: 14px 15px; font-size: 13px; }
 .bridge-node { color: var(--text-muted); font-size: 11px; overflow-wrap: anywhere; }
 .bridge-node:empty { display: none; }
+.bridge-auto-summary {
+  display: grid;
+  gap: 4px;
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--surface-2, var(--bg-canvas));
+}
+.bridge-auto-main { display: flex; align-items: center; gap: 7px; }
 .bridge-routes, .bridge-auth { display: grid; gap: 5px; min-width: 0; margin: 0; padding: 0; border: 0; }
 .bridge-routes legend, .bridge-auth legend { margin-bottom: 6px; }
 .bridge-route {
@@ -1671,7 +1680,9 @@ button:active:not(:disabled) {
   padding: 12px 14px;
 }
 .quick-connect-input { display: flex; align-items: center; gap: 8px; }
-.quick-connect-input .credential-field { flex: 1; }
+.quick-connect-input .credential-field { flex: 1; min-width: 0; }
+.quick-connect-input .quick-code-field { flex: 1.35; }
+.quick-connect-input .quick-pass-field { flex: 0.95; max-width: 240px; }
 .quick-connect-input > .btn, .quick-connect-input > .bridge-badge { flex: none; }
 .quick-connect-status { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 .quick-capsule {
@@ -1699,9 +1710,9 @@ button:active:not(:disabled) {
 .room-settings summary { cursor: pointer; }
 .room-settings-row { display: flex; align-items: center; gap: 8px; margin-top: 7px; }
 .room-settings-row .credential-field { flex: 1; }
-@media (max-width: 520px) {
+@media (max-width: 680px) {
   .quick-connect-input { flex-wrap: wrap; }
-  .quick-connect-input .credential-field { flex-basis: 100%; }
+  .quick-connect-input .credential-field, .quick-connect-input .quick-pass-field { flex: 1 1 100%; max-width: none; }
 }
 .local-host-toggle, .local-fingerprint {
   display: flex;

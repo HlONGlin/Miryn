@@ -85,7 +85,7 @@ test('lock clears prompts, previous target and credentials', () => {
 test('unexpected end keeps route and view-only but not entered credentials', async () => {
   const device = { id: 'peer' };
   store.getState().applyLock({ locked: false, hasPin: false, autoLockMinutes: 5 });
-  store.getState().openBridge({ input: 'peer', device });
+  store.getState().openBridge({ input: 'peer', device, initialPassword: 'entered', autoConnect: true });
   const session = { type: 'desktop', device, viewOnly: true, bridgeOptions: {
     authMode: 'password', password: 'entered', apiToken: 'private', bridgeMode: 'auto',
   } };
@@ -96,11 +96,24 @@ test('unexpected end keeps route and view-only but not entered credentials', asy
   assert.equal(retry.viewOnly, true);
   assert.equal(retry.route, 'auto');
   assert.equal(retry.useSavedKey, false);
+  assert.equal(retry.initialPassword, undefined);
+  assert.equal(retry.autoConnect, undefined);
   assert.doesNotMatch(JSON.stringify(retry), /entered|private/);
   store.getState().openBridge(retry);
   await store.getState().startSession(session);
   await store.getState().disconnect();
   assert.equal(store.getState().retryDesktop, null);
+});
+
+test('connect requests ToDesk-style autoConnect with saved key and lockOnConnect defaults off', () => {
+  assert.equal(store.getState().lockOnConnect, false);
+  store.getState().applyLock({ locked: false, hasPin: false, autoLockMinutes: 5 });
+  store.getState().connect({ id: '737088314', source: 'server', hasDesktop: true, hasSsh: true }, 'desktop');
+  const prompt = store.getState().bridgePrompt;
+  assert.equal(prompt.input, '737088314');
+  assert.equal(prompt.autoConnect, true);
+  assert.equal(prompt.useSavedKey, true);
+  assert.equal(prompt.type, 'desktop');
 });
 
 test('overload discards dependent deltas and requests only one IDR until recovery', () => {

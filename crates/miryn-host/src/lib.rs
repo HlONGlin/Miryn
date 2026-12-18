@@ -15,3 +15,4 @@ pub mod iroh_bridge;
 pub mod lan_discovery;
 pub mod protocol;
 pub mod session;
+pub mod ws_relay;

@@ -10,6 +10,7 @@ axum.workspace = true
 bincode.workspace = true
 bytes.workspace = true
 chrono.workspace = true
+futures-util.workspace = true
 hex.workspace = true
 miryn-proto.workspace = true
 quinn.workspace = true

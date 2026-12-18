@@ -351,7 +351,7 @@ impl Default for ConnectionConfig {
             access_key: String::new(),
             api_token: String::new(),
             host_enabled: true,
-            lock_on_connect: cfg!(not(target_os = "android")),
+            lock_on_connect: false,
             wireguard_conf: None,
             public_room_peer: None,
             last_room_engine: None,
@@ -370,9 +370,12 @@ impl Default for ConnectionConfig {
 #[test]
 fn default_host_mode_preserves_saved_opt_out() -> Result<()> {
     let new_config: ConnectionConfig = serde_json::from_str("{}")?;
-    let saved_config: ConnectionConfig = serde_json::from_str(r#"{"host_enabled":false}"#)?;
+    let saved_config: ConnectionConfig =
+        serde_json::from_str(r#"{"host_enabled":false,"lock_on_connect":true}"#)?;
     assert!(new_config.host_enabled);
+    assert!(!new_config.lock_on_connect);
     assert!(!saved_config.host_enabled);
+    assert!(saved_config.lock_on_connect);
     Ok(())
 }
 

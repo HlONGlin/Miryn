@@ -31,7 +31,7 @@ use tokio::{
 use tower_http::cors::CorsLayer;
 use uuid::Uuid;
 
-use crate::{bridge, config::ServerConfig, db::Database};
+use crate::{bridge, config::ServerConfig, db::Database, ws_relay};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -58,10 +58,15 @@ pub fn build_router_with_relay(
 }
 
 fn router(state: AppState, relay: Option<crate::quic_relay::QuicRelayServer>) -> Router {
+    let ws = ws_relay::WsRelayState::new(Arc::clone(&state.active_relays));
     let mut api = Router::new();
     if let Some(relay) = relay {
+        let ws_stats = ws.clone();
         api = api.route("/api/v1/relay/stats", get(move || async move {
-            Json(json!({"forwarded_bytes": relay.forwarded_bytes(), "active_relays": relay.active_relays()}))
+            Json(json!({
+                "forwarded_bytes": relay.forwarded_bytes().saturating_add(ws_stats.forwarded_bytes()),
+                "active_relays": relay.active_relays(),
+            }))
         }));
     }
     api.route("/api/v1/node", get(node_info))
@@ -72,6 +77,11 @@ fn router(state: AppState, relay: Option<crate::quic_relay::QuicRelayServer>) ->
         .route("/api/v1/devices/{id}/cert", get(get_cert).post(set_cert))
         .route("/api/v1/signaling/punch", post(punch))
         .route("/api/v1/signaling/pending/{id}", get(pending_relays))
+        .route("/api/v1/signaling/relay-tcp", post(ws_relay::request_tcp_relay))
+        .route(
+            "/api/v1/signaling/pending-tcp/{id}",
+            get(ws_relay::pending_tcp_relays),
+        )
         .route(
             "/api/v1/devices/{id}/capabilities",
             get(bridge::get_capabilities).post(bridge::set_capabilities),
@@ -80,8 +90,10 @@ fn router(state: AppState, relay: Option<crate::quic_relay::QuicRelayServer>) ->
         .route("/api/v1/bridge/easytier", post(bridge::invite))
         .route("/api/v1/bridge/easytier/pending/{id}", get(bridge::pending))
         .route_layer(middleware::from_fn_with_state(state.clone(), authorize))
+        .route("/api/v1/relay/ws", get(ws_relay::ws_relay_upgrade))
         .route("/health", get(health))
         .route("/ready", get(ready))
+        .layer(Extension(ws))
         .layer(CorsLayer::permissive())
         .with_state(state)
 }

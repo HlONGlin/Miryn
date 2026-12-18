@@ -593,6 +593,8 @@ impl Host {
             tasks.spawn(async move { host.maintain_registration(easytier_ready, token_tx).await });
             let host = self.clone();
             tasks.spawn(async move { host.poll_relay().await });
+            let host = self.clone();
+            tasks.spawn(async move { host.poll_tcp_relay().await });
             if let Some(binary) = binary {
                 let host = self.clone();
                 tasks.spawn(async move { host.poll_mesh_invites(binary, token_rx).await });
@@ -944,6 +946,69 @@ impl Host {
                 Err(error) => {
                     tracing::debug!(%error, "relay queue unavailable");
                     time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+        }
+    }
+
+    async fn poll_tcp_relay(&self) -> Result<()> {
+        let url = format!(
+            "{}/api/v1/signaling/pending-tcp/{}?wait_ms=25000",
+            self.config.server_url, self.config.device_id
+        );
+        let mut workers = JoinSet::new();
+        loop {
+            let poll_started = time::Instant::now();
+            let pending = async {
+                let response = self
+                    .authorized(self.http.get(&url))
+                    .timeout(Duration::from_secs(30))
+                    .send()
+                    .await?;
+                if response.status() == reqwest::StatusCode::NOT_FOUND {
+                    return Ok::<_, reqwest::Error>(None);
+                }
+                let tickets = response.error_for_status()?.json::<Vec<RelayTicket>>().await?;
+                Ok(Some(tickets))
+            };
+            tokio::pin!(pending);
+            let outcome = loop {
+                tokio::select! {
+                    Some(_) = workers.join_next() => {}
+                    outcome = &mut pending => break outcome,
+                }
+            };
+            match outcome {
+                Ok(None) => {
+                    // Older control planes without TCP/WS relay return 404; back off quietly.
+                    time::sleep(Duration::from_secs(60)).await;
+                }
+                Ok(Some(tickets)) if tickets.is_empty() => {
+                    time::sleep_until(poll_started + Duration::from_secs(1)).await;
+                }
+                Ok(Some(tickets)) => {
+                    let Ok(bound) = self.local_addr() else {
+                        time::sleep(Duration::from_secs(1)).await;
+                        continue;
+                    };
+                    for ticket in tickets {
+                        let Ok(permit) = self.connections.clone().try_acquire_owned() else {
+                            break;
+                        };
+                        let server_url = self.config.server_url.clone();
+                        workers.spawn(async move {
+                            let _permit = permit;
+                            if let Err(error) =
+                                crate::ws_relay::run_ws_host(&server_url, &ticket, bound).await
+                            {
+                                tracing::debug!(%error, "TCP/WS relay bridge ended");
+                            }
+                        });
+                    }
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "TCP/WS relay queue unavailable");
+                    time::sleep(Duration::from_secs(2)).await;
                 }
             }
         }

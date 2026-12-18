@@ -11,7 +11,7 @@ export type View = 'devices' | 'desktop' | 'ssh' | 'nodes' | 'settings' | 'quick
 export type NodeTab = "connection" | "deploy" | "ecosystem";
 type SessionType = 'desktop' | 'ssh';
 export type Session = { sessionId?: string; type: SessionType; device: Device; bridgeOptions?: BridgeConnectOptions; viewOnly?: boolean };
-export type BridgePrompt = { useSavedKey?: boolean; viewOnly?: boolean; route?: BridgeConnectOptions['bridgeMode']; auth?: BridgeConnectOptions['authMode']; input: string; device?: Device; type?: SessionType; savedDeviceId?: string };
+export type BridgePrompt = { useSavedKey?: boolean; autoConnect?: boolean; initialPassword?: string; viewOnly?: boolean; route?: BridgeConnectOptions['bridgeMode']; auth?: BridgeConnectOptions['authMode']; input: string; device?: Device; type?: SessionType; savedDeviceId?: string };
 interface Store {
   theme: 'light' | 'dark'; chrome: Chrome; activeView: View; sidebarOpen: boolean;
   toggleTheme: () => void;
@@ -79,7 +79,7 @@ function connectionState(boot: Bootstrap) {
   return {
     devices: boot.devices, meshStatus: boot.meshStatus, nodeInfo: boot.nodeInfo, eco: boot.ecoSwitches,
     serverUrl: boot.serverUrl, serverConfigured: boot.serverConfigured, accessKey: boot.accessKey ?? '',
-    apiToken: boot.apiToken ?? '', hostEnabled: boot.hostEnabled, lockOnConnect: boot.lockOnConnect ?? !isAndroid, hostRunning: boot.hostRunning, hostQuicPort: boot.hostQuicPort,
+    apiToken: boot.apiToken ?? '', hostEnabled: boot.hostEnabled, lockOnConnect: boot.lockOnConnect ?? false, hostRunning: boot.hostRunning, hostQuicPort: boot.hostQuicPort,
     hostCertificateSha256: boot.hostCertificateSha256,
     tempPassword: boot.tempPassword ?? '', hasFixedPassword: boot.hasFixedPassword, easytierReady: boot.easytierReady,
     shareCode: boot.shareCode,
@@ -95,7 +95,7 @@ export const useMirynStore = create<Store>((set, get) => ({
   localDeviceCode: isNative ? '—' : 'MRN-842-910',
   meshStatus: isNative ? { ...previewMesh, easytierAvailable: false, easytierBinaryFound: false, peerCount: 0, externalPeerCount: 0, rttMs: null, natType: 'Userspace' } : previewMesh,
   nodeInfo: null, serverUrl: null, serverConfigured: false, accessKey: '', apiToken: '',
-  hostEnabled: true, lockOnConnect: !isAndroid, hostRunning: false, hostQuicPort: null, hostCertificateSha256: null, hostPending: false,
+  hostEnabled: true, lockOnConnect: false, hostRunning: false, hostQuicPort: null, hostCertificateSha256: null, hostPending: false,
   tempPassword: '', hasFixedPassword: false, easytierReady: false, shareCode: '',
   publicRoom: null, lanPeerCount: 0, defaultPublicRoomPeer: defaultEasyTierPeer,
   easytierNodePool: [], easytierPoolUrl: null, nodeTab: "connection",
@@ -276,7 +276,7 @@ export const useMirynStore = create<Store>((set, get) => ({
   },
   connect(device, type) {
     if (device.source !== 'local') {
-      get().openBridge({ input: device.id, device, type });
+      get().openBridge({ input: device.id, device, type, autoConnect: true, useSavedKey: true });
     } else {
       void get().startSession({ device, type });
     }
@@ -331,7 +331,7 @@ export const useMirynStore = create<Store>((set, get) => ({
       }
       const retryDesktop: BridgePrompt | null = prompt && bridgeOptions
         ? {
-          ...prompt, type, device, viewOnly: session.viewOnly, route: bridgeOptions.bridgeMode, auth: bridgeOptions.authMode,
+          ...prompt, initialPassword: undefined, autoConnect: undefined, type, device, viewOnly: session.viewOnly, route: bridgeOptions.bridgeMode, auth: bridgeOptions.authMode,
           useSavedKey: bridgeOptions.authMode === 'password' && bridgeOptions.targetServerUrl === get().serverUrl &&
             !!get().accessKey && bridgeOptions.password === get().accessKey,
         }

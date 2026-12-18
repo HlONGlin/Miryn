@@ -12,7 +12,7 @@ export function BridgeConnectModal() {
 function ConnectForm({ prompt }: { prompt: BridgePrompt }) {
   const { sessionPending, connectionError, accessKey, serverUrl, startSession } = useMirynStore();
   const dialog = useRef<HTMLDialogElement>(null);
-  const retry = useRef(!!prompt.route);
+  const autoLaunch = useRef(!!prompt.route || !!prompt.autoConnect);
   const [result, setResult] = useState<BridgePreflight>();
   const [probeError, setProbeError] = useState('');
   const [tokenInput, setTokenInput] = useState('');
@@ -26,7 +26,7 @@ function ConnectForm({ prompt }: { prompt: BridgePrompt }) {
   const [mode, setMode] = useState<BridgeMode>('auto');
   const [auth, setAuth] = useState<'password' | 'approval'>(prompt.auth ?? 'password');
   const savedPassword = result?.resolvedServerUrl && result.resolvedServerUrl === serverUrl ? accessKey : '';
-  const [enteredPassword, setEnteredPassword] = useState<string>();
+  const [enteredPassword, setEnteredPassword] = useState<string | undefined>(prompt.initialPassword);
   const [selectedType, setSelectedType] = useState<'desktop' | 'ssh'>();
   const [viewOnly, setViewOnly] = useState(!!prompt.viewOnly);
   const password = enteredPassword ?? savedPassword;
@@ -49,29 +49,39 @@ function ConnectForm({ prompt }: { prompt: BridgePrompt }) {
     void bridge.bridgePreflight(prompt.input, apiToken, bootstrapPeer, prompt.savedDeviceId).then((preflight) => {
       if (!active) return;
       setResult(preflight);
-      // Only reuse a fresh route to the same device. Never retain an entered password or API token.
-      const route = preflight.options.find((item) => item.mode === prompt.route && item.available);
+      const preferredRoute = preflight.options.find((item) => item.mode === prompt.route && item.available)
+        ?? preflight.options.find((item) => item.mode === 'auto' && item.available)
+        ?? preflight.options.find((item) => item.recommended && item.available)
+        ?? preflight.options.find((item) => item.available);
+      setMode(preferredRoute?.mode ?? 'auto');
+      // Auto-connect immediately with ToDesk-style zero-friction auto routing when credentials are ready.
+      // Never retain an entered password or API token across disconnects.
       const store = useMirynStore.getState();
+      const targetDevice = preflight.targetDevice ?? prompt.device;
+      const targetType = prompt.type ?? (targetDevice?.hasSsh && !targetDevice.hasDesktop ? 'ssh' : 'desktop');
+      const channelReady = !!targetDevice && (targetType === 'desktop' ? targetDevice.hasDesktop : targetDevice.hasSsh);
+      const inlinePass = prompt.initialPassword?.trim() || '';
       const saved = prompt.useSavedKey && preflight.resolvedServerUrl === store.serverUrl ? store.accessKey : '';
+      const resolvedPass = inlinePass || saved;
       const approval = prompt.auth === 'approval';
-      if (retry.current && route && preflight.targetOnline && preflight.targetDevice?.hasDesktop &&
-          preflight.targetDevice.id === prompt.device?.id && preflight.targetDeviceId === prompt.device.id &&
-          (approval ? preflight.acceptsInteractiveApproval : !!saved)) {
-        retry.current = false;
+      const sameDevice = !prompt.route || (
+        preflight.targetDevice?.id === prompt.device?.id && preflight.targetDeviceId === prompt.device?.id
+      );
+      if (autoLaunch.current && preferredRoute && preflight.targetOnline && channelReady && sameDevice &&
+          (approval ? preflight.acceptsInteractiveApproval : (!!resolvedPass || !isNative))) {
+        autoLaunch.current = false;
         void store.startSession({
-          device: preflight.targetDevice, type: 'desktop', viewOnly: prompt.viewOnly,
+          device: targetDevice, type: targetType, viewOnly: targetType === 'desktop' && !!prompt.viewOnly,
           bridgeOptions: {
-            bridgeMode: route.mode, targetServerUrl: preflight.resolvedServerUrl, targetAddrs: route.targetAddrs,
+            bridgeMode: preferredRoute.mode, targetServerUrl: preflight.resolvedServerUrl, targetAddrs: preferredRoute.targetAddrs,
             directTarget: preflight.directTarget, apiToken,
-            ...(approval ? { authMode: 'approval' } : { authMode: 'password', password: saved }),
+            ...(approval ? { authMode: 'approval' } : { authMode: 'password', password: resolvedPass }),
           },
         });
+        return;
       }
-      retry.current = false;
-      setMode(preflight.options.find((route) => route.mode === prompt.route && route.available)?.mode ??
-        preflight.options.find((route) => route.recommended && route.available)?.mode ??
-        preflight.options.find((route) => route.available)?.mode ?? 'auto');
-    }).catch((error) => { if (active) { retry.current = false; setProbeError(errorText(error)); } });
+      autoLaunch.current = false;
+    }).catch((error) => { if (active) { autoLaunch.current = false; setProbeError(errorText(error)); } });
     return () => { active = false; };
   }, [prompt, apiToken, bootstrapPeer, probeAttempt]);
 
@@ -137,21 +147,35 @@ function ConnectForm({ prompt }: { prompt: BridgePrompt }) {
           </p>}
           {!result.targetOnline && <p role="status" className="setting-desc">目标设备离线或不存在</p>}
           {result.targetOnline && !supported && <p role="status" className="setting-desc">该设备未提供此连接通道</p>}
-          <fieldset className="bridge-routes" disabled={sessionPending}>
-            <legend className="setting-title">选择组网与桥接方案</legend>
-            {result.options.map((route) => <label key={route.mode} className="bridge-route" data-selected={mode === route.mode}
-              data-available={route.available}>
-              <input type="radio" name="bridge-mode" checked={mode === route.mode} disabled={!route.available}
-                onChange={() => setMode(route.mode)} />
-              <span className="bridge-option-text">
-                <span>{route.label}{(route.mode === 'easytier_ephemeral' || route.mode === 'easytier_public_room') && <small className="mono"> --no-tun</small>}</span>
-                {(route.reason || route.mode === 'auto') &&
-                  <span className="setting-desc">{route.reason ?? 'LAN 直连 → 组网直连 → 公网中继'}</span>}
-              </span>
-              {route.recommended && <span className="bridge-badge">推荐</span>}
-              {route.mode === 'easytier_ephemeral' && route.available && <span className="bridge-ready"><span className="dot online" />就绪</span>}
-            </label>)}
-          </fieldset>
+          <div className="bridge-auto-summary">
+            <div className="bridge-auto-main">
+              <span className="dot online" />
+              <span className="setting-title">{option?.label ?? '智能自动优选'}</span>
+              {option?.recommended && <span className="bridge-badge">自动优选</span>}
+            </div>
+            <div className="setting-desc">
+              {mode === 'auto'
+                ? '自动竞速：局域网/公网直连 → 虚拟网直连 → 公网中继兜底，无需手动切换'
+                : (option?.reason ?? '已手动指定此连接线路')}
+            </div>
+          </div>
+          {result.options.length > 1 && <details className="room-settings">
+            <summary>高级线路与桥接设置（默认智能优选）</summary>
+            <fieldset className="bridge-routes" disabled={sessionPending} style={{ marginTop: 8 }}>
+              {result.options.map((route) => <label key={route.mode} className="bridge-route" data-selected={mode === route.mode}
+                data-available={route.available}>
+                <input type="radio" name="bridge-mode" checked={mode === route.mode} disabled={!route.available}
+                  onChange={() => setMode(route.mode)} />
+                <span className="bridge-option-text">
+                  <span>{route.label}{(route.mode === 'easytier_ephemeral' || route.mode === 'easytier_public_room') && <small className="mono"> --no-tun</small>}</span>
+                  {(route.reason || route.mode === 'auto') &&
+                    <span className="setting-desc">{route.reason ?? 'LAN 直连 → 组网直连 → 公网中继'}</span>}
+                </span>
+                {route.recommended && <span className="bridge-badge">推荐</span>}
+                {route.mode === 'easytier_ephemeral' && route.available && <span className="bridge-ready"><span className="dot online" />就绪</span>}
+              </label>)}
+            </fieldset>
+          </details>}
           <fieldset className="bridge-auth" disabled={sessionPending}>
             <legend className="setting-title">身份验证方式</legend>
             <div className="seg" role="group" aria-label="身份验证方式">
@@ -164,7 +188,7 @@ function ConnectForm({ prompt }: { prompt: BridgePrompt }) {
               </span>
             </div>
             {auth === 'password' && <label className="credential-field">
-              <input type="password" aria-label="远端设备密码" autoComplete="off" value={password}
+              <input type="password" autoFocus aria-label="远端设备密码" autoComplete="off" value={password}
                 placeholder={result.hasTempPassword ? '6 位临时密码或固定密码' : '设备访问密码'}
                 onChange={(event) => setEnteredPassword(event.target.value)} />
             </label>}
@@ -173,7 +197,7 @@ function ConnectForm({ prompt }: { prompt: BridgePrompt }) {
             <input type="checkbox" checked={viewOnly} disabled={sessionPending} onChange={(event) => setViewOnly(event.target.checked)} />
             <span>只读观看模式（仅观看画面，禁止向远端发送鼠标与键盘输入）</span>
           </label>}
-        </> : !probeError && <p className="setting-desc" role="status">正在预探测目标与桥接方案…</p>}
+        </> : !probeError && <p className="setting-desc" role="status">正在智能检测线路（直连 / 中继自动优选）…</p>}
         {(probeError || connectionError) && <p className="bridge-error" role="alert">{probeError || connectionError}</p>}
         {needsToken && <label className="credential-field">
           <input type="password" aria-label="目标节点 API 令牌" autoComplete="off" value={tokenInput}

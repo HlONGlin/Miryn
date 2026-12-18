@@ -138,10 +138,10 @@ function EntryActions({
     const { saved } = entry;
     return <>
       {saved.hasDesktop && <button type="button" className="btn btn-primary" style={flex} disabled={sessionPending}
-        onClick={() => openBridge({ input: saved.targetInput, savedDeviceId: saved.id, type: 'desktop' })}>远程桌面</button>}
+        onClick={() => openBridge({ input: saved.targetInput, savedDeviceId: saved.id, type: 'desktop', autoConnect: true, useSavedKey: true })}>远程桌面</button>}
       {saved.hasSsh && <button type="button" className={`btn ${saved.hasDesktop ? 'btn-secondary' : 'btn-primary'}`}
         style={saved.hasDesktop ? undefined : flex} disabled={sessionPending}
-        onClick={() => openBridge({ input: saved.targetInput, savedDeviceId: saved.id, type: 'ssh' })}>{saved.hasDesktop ? 'SSH' : 'SSH 终端'}</button>}
+        onClick={() => openBridge({ input: saved.targetInput, savedDeviceId: saved.id, type: 'ssh', autoConnect: true, useSavedKey: true })}>{saved.hasDesktop ? 'SSH' : 'SSH 终端'}</button>}
       {menu}
     </>;
   }
