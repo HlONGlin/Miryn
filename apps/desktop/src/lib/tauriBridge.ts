@@ -27,7 +27,7 @@ export interface Bootstrap {
   localDeviceCode: string; platform: Platform; devices: Device[];
   meshStatus: MeshStatus; ecoSwitches: Eco; prefs: Prefs; nodeInfo: NodeInfo | null;
   serverUrl: string | null; serverConfigured: boolean; accessKey?: string; apiToken?: string;
-  hostEnabled: boolean; hostRunning: boolean; hostQuicPort: number | null;
+  hostEnabled: boolean; lockOnConnect: boolean; hostRunning: boolean; hostQuicPort: number | null;
   hostCertificateSha256: string | null;
   tempPassword?: string; hasFixedPassword: boolean; easytierReady: boolean; shareCode: string;
   lanPeerCount: number; publicRoom: PublicRoomState | null; defaultPublicRoomPeer: string;
@@ -60,6 +60,12 @@ export interface FileTransferDirInfo {
 }
 export interface LockState {
   locked: boolean; hasPin: boolean; autoLockMinutes: number;
+}
+export interface RemoteSessionLockStatus {
+  activeSession: boolean;
+  locked: boolean;
+  mode: 'unlocked' | 'systemLock' | 'localFallback';
+  reason: string | null;
 }
 export interface TunnelRuleInfo {
   id: string; localPort: number; targetHost: string; targetPort: number; active: boolean;
@@ -291,7 +297,7 @@ export const bridge = {
     if (isNative) return invoke('get_bootstrap_state');
     return { devices: previewDevices, localDeviceCode: 'MRN-842-910', platform: 'windows', meshStatus: previewMesh,
       ecoSwitches: { ...previewEco }, prefs: previewPrefs, nodeInfo: null, serverUrl: null,
-      serverConfigured: false, accessKey: '', apiToken: '', hostEnabled: true, hostRunning: true, hostQuicPort: 14435,
+      serverConfigured: false, accessKey: '', apiToken: '', hostEnabled: true, lockOnConnect: !isAndroid, hostRunning: true, hostQuicPort: 14435,
       tempPassword: previewTempPassword, hasFixedPassword: false, easytierReady: true, shareCode: '842 910 335',
       hostCertificateSha256: null, lanPeerCount: 0, publicRoom: previewRoom, defaultPublicRoomPeer: previewNodePool[0] ?? '', easytierNodePool: [...previewNodePool], easytierPoolUrl: null, savedDevices: [...previewSavedDevices], lastRoomEngine: previewLastRoomEngine };
   },
@@ -299,6 +305,21 @@ export const bridge = {
     return invoke('set_connection_config', { serverUrl, accessKey, apiToken });
   },
   setHostEnabled(enabled: boolean): Promise<Bootstrap> { return invoke('set_host_enabled', { enabled }); },
+  async setLockOnConnect(enabled: boolean): Promise<Bootstrap> {
+    if (isNative) return invoke('set_lock_on_connect', { enabled });
+    return { ...(await bridge.bootstrap()), lockOnConnect: enabled };
+  },
+  async getRemoteSessionLockStatus(): Promise<RemoteSessionLockStatus> {
+    if (isNative) return invoke('get_remote_session_lock_status');
+    return { activeSession: false, locked: false, mode: 'unlocked', reason: null };
+  },
+  async unlockRemoteSession(pin?: string): Promise<void> {
+    if (isNative) return invoke('unlock_remote_session', { pin: pin ?? null });
+  },
+  async rejectRemoteSession(): Promise<void> {
+    if (isNative) return invoke('reject_remote_session');
+  },
+  remoteSessionLockChanged: (callback: (status: RemoteSessionLockStatus) => void) => subscribe('remote-session-lock-changed', callback),
   async setFixedPassword(password: string): Promise<Bootstrap> {
     if (isNative) return invoke('set_fixed_password', { password });
     previewFixedPassword = password.trim();

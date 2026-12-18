@@ -1,4 +1,4 @@
-import { ChevronDown, ChevronUp } from 'lucide-react';
+import { ChevronDown, ChevronUp, Lock } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { bridge, errorText, isAndroid, isNative, type Device, type RemoteDisplay, type Telemetry } from '../lib/tauriBridge';
 import { useMobileDesktopInput, type TouchMode } from '../lib/useMobileDesktopInput';
@@ -31,6 +31,8 @@ export function RemoteDesktopView({ device, telemetry: initialTelemetry, viewOnl
   const [foreground, setForeground] = useState(!document.hidden);
   const [touchMode, setTouchMode] = useState<TouchMode>('trackpad');
   const [localReadOnly, setLocalReadOnly] = useState(false);
+  const [remoteLockedScreen, setRemoteLockedScreen] = useState(initialTelemetry.codec === '—');
+  const prevRemoteLocked = useRef(remoteLockedScreen);
   const inputBlocked = viewOnly || localReadOnly || opts.privacy;
   const [zoom, setZoom] = useState<Zoom>('fit');
   const [clipboard, setClipboard] = useState(false);
@@ -61,9 +63,22 @@ export function RemoteDesktopView({ device, telemetry: initialTelemetry, viewOnl
   }, []);
   const remote = isNative && device.source !== 'local' && device.source !== 'sample';
   const unlock = useCallback(() => useMirynStore.setState({ keyboardLocked: false }), []);
-  const input = useRemoteInput(device.id, remote && !inputBlocked, keyboardLocked && !inputBlocked, unlock);
+  const handleInputError = useCallback((error: unknown) => {
+    notify(`远端输入未送达：${errorText(error)}`);
+  }, [notify]);
+  const input = useRemoteInput(device.id, remote && !inputBlocked, keyboardLocked && !inputBlocked, unlock, handleInputError);
   const touch = useMobileDesktopInput(device.id, remote && !inputBlocked && (!isAndroid || foreground), touchMode);
   const canvas = useRef<HTMLCanvasElement>(null);
+
+  useEffect(() => {
+    if (prevRemoteLocked.current && !remoteLockedScreen && !opts.privacy && remote) {
+      notify('被控端已本地解锁，远程控制已就绪');
+    }
+    prevRemoteLocked.current = remoteLockedScreen;
+    if (remote && !inputBlocked && !remoteLockedScreen && !isAndroid) {
+      canvas.current?.focus({ preventScroll: true });
+    }
+  }, [remote, inputBlocked, remoteLockedScreen, opts.privacy, notify]);
   const telemetry = frameStats?.telemetry ?? initialTelemetry;
   const decodeMs = frameStats?.decodeMs ?? 0;
   const drawMs = frameStats?.drawMs ?? 0;
@@ -130,6 +145,9 @@ export function RemoteDesktopView({ device, telemetry: initialTelemetry, viewOnl
       onError: (message) => {
         if (active && lastError !== message && !useMirynStore.getState().sessionPending) notify(message);
         lastError = message;
+      },
+      onBlackoutChange: (blackout) => {
+        if (active) setRemoteLockedScreen(blackout);
       },
     });
 
@@ -463,6 +481,15 @@ export function RemoteDesktopView({ device, telemetry: initialTelemetry, viewOnl
             )}
               {touch.cursor && touchMode === 'trackpad' && !inputBlocked && <span className="remote-touch-cursor" aria-hidden
                 style={{ left: touch.cursor.x, top: touch.cursor.y }} />}
+              {remote && remoteLockedScreen && !opts.privacy && (
+                <div className="rd-remote-lock-banner" role="status" aria-live="polite">
+                  <Lock size={18} />
+                  <div>
+                    <div className="rd-remote-lock-title">被控电脑已锁屏，远程输入已暂停</div>
+                    <div className="rd-remote-lock-desc">请在被控端本地解锁屏幕（或在应用内确认解锁）后，画面与键鼠控制将自动恢复</div>
+                  </div>
+                </div>
+              )}
             </div>
 
             <div className="rd-win-taskbar mono">

@@ -188,6 +188,27 @@ pub(crate) struct DesktopEvent<T> {
     pub value: T,
 }
 
+#[derive(Clone)]
+pub(crate) struct InputSender {
+    commands: mpsc::Sender<ClientDesktopMsg>,
+    view_only: bool,
+}
+
+impl InputSender {
+    pub(crate) async fn send_input(&self, event: miryn_proto::InputEvent) -> Result<()> {
+        if self.view_only {
+            return Ok(());
+        }
+        timeout(
+            Duration::from_secs(2),
+            self.commands.send(ClientDesktopMsg::Input(event)),
+        )
+        .await
+        .context("远端桌面控制通道繁忙")?
+        .map_err(|_| anyhow::anyhow!("远端桌面连接已结束"))
+    }
+}
+
 pub struct RemoteDesktop {
     pub device_id: String,
     pub connection: RemoteConnection,
@@ -531,11 +552,11 @@ impl RemoteDesktop {
         }
     }
 
-    pub async fn send_input(&self, event: miryn_proto::InputEvent) -> Result<()> {
-        if self.view_only {
-            return Ok(());
+    pub(crate) fn input_sender(&self) -> InputSender {
+        InputSender {
+            commands: self.commands.clone(),
+            view_only: self.view_only,
         }
-        self.send(ClientDesktopMsg::Input(event)).await
     }
 
     pub fn set_audio_enabled(&self, enabled: bool) -> bool {

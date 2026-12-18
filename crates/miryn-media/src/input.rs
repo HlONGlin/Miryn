@@ -30,18 +30,44 @@ impl InputInjector for MockInputInjector {
     }
 }
 
+/// Enables Per-Monitor-V2 DPI awareness on Windows so `GetSystemMetrics`,
+/// `GetCursorPos`, `SetCursorPos`, and `SendInput` coordinates match DXGI
+/// physical display coordinates on HiDPI / scaled monitors.
+pub fn enable_dpi_awareness() {
+    #[cfg(target_os = "windows")]
+    windows_input::enable_dpi_awareness();
+}
+
 #[cfg(target_os = "windows")]
 mod windows_input {
     use super::*;
     use anyhow::{anyhow, ensure};
     use miryn_proto::MouseButton;
-    use windows::Win32::UI::{
-        Input::KeyboardAndMouse::*,
-        WindowsAndMessaging::{
-            GetSystemMetrics, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
-            SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    use windows::Win32::{
+        Foundation::POINT,
+        UI::{
+            Input::KeyboardAndMouse::*,
+            WindowsAndMessaging::{
+                GetCursorPos, GetSystemMetrics, SetCursorPos, SetProcessDPIAware, SM_CXSCREEN,
+                SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+                SM_YVIRTUALSCREEN,
+            },
         },
     };
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetProcessDpiAwarenessContext(value: isize) -> i32;
+    }
+
+    const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
+
+    pub(super) fn enable_dpi_awareness() {
+        let ok = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        if ok == 0 {
+            let _ = unsafe { SetProcessDPIAware() };
+        }
+    }
 
     #[derive(Default)]
     pub struct SendInputInjector {
@@ -57,27 +83,39 @@ mod windows_input {
                 .serialized
                 .lock()
                 .map_err(|_| anyhow!("SendInput lock poisoned"))?;
-            let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
-            let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
-            let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
-            let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
-            if vw > 1 && vh > 1 {
-                let nx = normalize(x.saturating_sub(vx), vw);
-                let ny = normalize(y.saturating_sub(vy), vh);
-                let input = [mouse(
-                    MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE,
-                    nx,
-                    ny,
-                    0,
-                )];
-                let sent = unsafe { SendInput(&input, std::mem::size_of::<INPUT>() as i32) };
-                if sent == 1 {
-                    return Ok(());
-                }
-            }
-            unsafe { windows::Win32::UI::WindowsAndMessaging::SetCursorPos(x, y) }?;
-            Ok(())
+            move_cursor_locked(x, y)
         }
+    }
+
+    fn move_cursor_locked(x: i32, y: i32) -> Result<()> {
+        let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+        let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+        let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
+        let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
+        if vw > 1 && vh > 1 {
+            let nx = normalize(x.saturating_sub(vx), vw);
+            let ny = normalize(y.saturating_sub(vy), vh);
+            let input = [mouse(
+                MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE,
+                nx,
+                ny,
+                0,
+            )];
+            let sent = unsafe { SendInput(&input, std::mem::size_of::<INPUT>() as i32) };
+            if sent == 1 && cursor_reached(x, y) {
+                return Ok(());
+            }
+        }
+        unsafe { SetCursorPos(x, y) }?;
+        Ok(())
+    }
+
+    fn cursor_reached(target_x: i32, target_y: i32) -> bool {
+        let mut actual = POINT::default();
+        if unsafe { GetCursorPos(&mut actual) }.is_err() {
+            return false;
+        }
+        (actual.x - target_x).abs() <= 2 && (actual.y - target_y).abs() <= 2
     }
 
     impl InputInjector for SendInputInjector {
@@ -92,14 +130,18 @@ mod windows_input {
             let mut inputs = Vec::with_capacity(9);
             match *event {
                 InputEvent::MouseMove { x, y, normalized } => {
-                    let (x, y) = if normalized {
-                        (x.clamp(0, 65535), y.clamp(0, 65535))
+                    let width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+                    let height = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+                    let (px, py) = if normalized {
+                        let scale = |v: i32, span: i32| {
+                            (i64::from(v.clamp(0, 65535)) * i64::from(span.saturating_sub(1).max(1))
+                                / 65535) as i32
+                        };
+                        (scale(x, width), scale(y, height))
                     } else {
-                        let width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-                        let height = unsafe { GetSystemMetrics(SM_CYSCREEN) };
-                        (normalize(x, width), normalize(y, height))
+                        (x, y)
                     };
-                    inputs.push(mouse(MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE, x, y, 0));
+                    return move_cursor_locked(px, py);
                 }
                 InputEvent::MouseButton { button, pressed } => {
                     let (down, up, data) = match button {
@@ -219,11 +261,13 @@ mod windows_input {
         {
             flags |= KEYEVENTF_EXTENDEDKEY;
         }
+        let scan = unsafe { MapVirtualKeyW(u32::from(key.0), MAPVK_VK_TO_VSC) as u16 };
         INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
                     wVk: key,
+                    wScan: scan,
                     dwFlags: flags,
                     ..Default::default()
                 },

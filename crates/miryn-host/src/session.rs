@@ -3,8 +3,8 @@ use std::{
     net::{Ipv6Addr, SocketAddr, UdpSocket},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU16, Ordering},
-        Arc,
+        atomic::{AtomicBool, AtomicU16, Ordering},
+        Arc, Mutex as StdMutex,
     },
     time::{Duration, Instant},
 };
@@ -59,6 +59,226 @@ const CORE_STREAM_LIMIT: u32 = 16;
 const TUNNEL_STREAM_LIMIT: u32 = 128;
 const CONNECTION_STREAM_LIMIT: u32 = CORE_STREAM_LIMIT + TUNNEL_STREAM_LIMIT + 16;
 const STREAM_HEADER_TIMEOUT: Duration = Duration::from_secs(5);
+const SYSTEM_LOCK_ENGAGE_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RemoteSessionLockMode {
+    Unlocked,
+    SystemLock,
+    LocalFallback,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteSessionLockStatus {
+    pub active_session: bool,
+    pub locked: bool,
+    pub mode: RemoteSessionLockMode,
+    pub reason: Option<String>,
+}
+
+impl RemoteSessionLockStatus {
+    pub fn idle() -> Self {
+        Self {
+            active_session: false,
+            locked: false,
+            mode: RemoteSessionLockMode::Unlocked,
+            reason: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalLockCommand {
+    Unlock,
+    Reject,
+}
+
+pub struct RemoteSessionLockController {
+    status: watch::Sender<RemoteSessionLockStatus>,
+    action: StdMutex<Option<mpsc::Sender<LocalLockCommand>>>,
+}
+
+impl Default for RemoteSessionLockController {
+    fn default() -> Self {
+        let (status, _) = watch::channel(RemoteSessionLockStatus::idle());
+        Self {
+            status,
+            action: StdMutex::new(None),
+        }
+    }
+}
+
+impl RemoteSessionLockController {
+    pub fn status(&self) -> RemoteSessionLockStatus {
+        self.status.borrow().clone()
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<RemoteSessionLockStatus> {
+        self.status.subscribe()
+    }
+
+    pub fn unlock_local(&self) -> Result<()> {
+        let tx = self
+            .action
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(tx) = tx else {
+            bail!("当前没有等待本地解锁的远程桌面会话");
+        };
+        tx.try_send(LocalLockCommand::Unlock)
+            .map_err(|_| anyhow::anyhow!("远程桌面会话已结束"))
+    }
+
+    pub fn reject_session(&self) -> Result<()> {
+        let tx = self
+            .action
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(tx) = tx else {
+            bail!("当前没有活动的远程桌面会话");
+        };
+        tx.try_send(LocalLockCommand::Reject)
+            .map_err(|_| anyhow::anyhow!("远程桌面会话已结束"))
+    }
+
+    fn publish(&self, next: RemoteSessionLockStatus) {
+        self.status.send_if_modified(|current| {
+            if *current == next {
+                false
+            } else {
+                *current = next;
+                true
+            }
+        });
+    }
+
+    fn attach(self: &Arc<Self>, tx: mpsc::Sender<LocalLockCommand>, initial: RemoteSessionLockStatus) -> SessionLockGuard {
+        *self.action.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+        self.publish(initial);
+        SessionLockGuard {
+            controller: Arc::clone(self),
+        }
+    }
+}
+
+struct SessionLockGuard {
+    controller: Arc<RemoteSessionLockController>,
+}
+
+impl Drop for SessionLockGuard {
+    fn drop(&mut self) {
+        *self
+            .controller
+            .action
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        self.controller.publish(RemoteSessionLockStatus::idle());
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RemoteLockGate {
+    Unlocked,
+    EngagingSystemLock { started_at: Instant },
+    LockedBySystem,
+    LocalFallback { reason: String },
+}
+
+impl RemoteLockGate {
+    fn on_session_start<F>(
+        enabled: bool,
+        os_locked: bool,
+        now: Instant,
+        lock_os: F,
+    ) -> Self
+    where
+        F: FnOnce() -> Result<()>,
+    {
+        if !enabled {
+            return Self::Unlocked;
+        }
+        if os_locked {
+            return Self::LockedBySystem;
+        }
+        match lock_os() {
+            Ok(()) => Self::EngagingSystemLock { started_at: now },
+            Err(error) => Self::LocalFallback {
+                reason: error.to_string(),
+            },
+        }
+    }
+
+    fn is_blocked(&self) -> bool {
+        !matches!(self, Self::Unlocked)
+    }
+
+    fn needs_poll(&self) -> bool {
+        matches!(self, Self::EngagingSystemLock { .. } | Self::LockedBySystem)
+    }
+
+    fn observe_os_lock(&mut self, os_locked: bool, now: Instant) -> bool {
+        let before = self.clone();
+        match self {
+            Self::Unlocked => {}
+            Self::EngagingSystemLock { started_at } => {
+                if os_locked {
+                    *self = Self::LockedBySystem;
+                } else if now.duration_since(*started_at) >= SYSTEM_LOCK_ENGAGE_TIMEOUT {
+                    *self = Self::LocalFallback {
+                        reason: "系统锁屏未在 3 秒内生效（可能受系统策略限制），已切换为应用内本地解锁保护".into(),
+                    };
+                }
+            }
+            Self::LockedBySystem => {
+                if !os_locked {
+                    *self = Self::Unlocked;
+                }
+            }
+            Self::LocalFallback { .. } => {
+                if os_locked {
+                    *self = Self::LockedBySystem;
+                }
+            }
+        }
+        *self != before
+    }
+
+    fn unlock_local(&mut self) -> bool {
+        if self.is_blocked() {
+            *self = Self::Unlocked;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn status(&self) -> RemoteSessionLockStatus {
+        match self {
+            Self::Unlocked => RemoteSessionLockStatus {
+                active_session: true,
+                locked: false,
+                mode: RemoteSessionLockMode::Unlocked,
+                reason: None,
+            },
+            Self::EngagingSystemLock { .. } | Self::LockedBySystem => RemoteSessionLockStatus {
+                active_session: true,
+                locked: true,
+                mode: RemoteSessionLockMode::SystemLock,
+                reason: Some("远程连接已建立，被控端已锁屏，等待本地解锁后开放远程操作".into()),
+            },
+            Self::LocalFallback { reason } => RemoteSessionLockStatus {
+                active_session: true,
+                locked: true,
+                mode: RemoteSessionLockMode::LocalFallback,
+                reason: Some(reason.clone()),
+            },
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct Host {
@@ -74,6 +294,8 @@ pub struct Host {
     mesh_sessions: Arc<Mutex<HashMap<Uuid, oneshot::Sender<()>>>>,
     recv_dir: Arc<RwLock<PathBuf>>,
     capabilities: Arc<RwLock<HostCapabilities>>,
+    lock_on_connect: Arc<AtomicBool>,
+    remote_lock: Arc<RemoteSessionLockController>,
 }
 
 fn bind_direct_socket(addr: SocketAddr) -> std::io::Result<UdpSocket> {
@@ -117,6 +339,7 @@ impl Host {
             None => build_server_endpoint_from_socket(socket, &mtu)?,
         };
         let recv_dir = Arc::new(RwLock::new(config.recv_dir.clone()));
+        let lock_on_connect = Arc::new(AtomicBool::new(config.capture.lock_on_connect));
         Ok(Self {
             config: Arc::new(config),
             direct,
@@ -133,11 +356,25 @@ impl Host {
             mesh_sessions: Arc::default(),
             recv_dir,
             capabilities: Arc::new(RwLock::new(HostCapabilities::from_env())),
+            lock_on_connect,
+            remote_lock: Arc::new(RemoteSessionLockController::default()),
         })
     }
 
     pub fn auth_state(&self) -> Arc<RwLock<HostAuthState>> {
         self.auth.clone()
+    }
+
+    pub fn remote_lock_controller(&self) -> Arc<RemoteSessionLockController> {
+        self.remote_lock.clone()
+    }
+
+    pub fn set_lock_on_connect(&self, enabled: bool) {
+        self.lock_on_connect.store(enabled, Ordering::Release);
+    }
+
+    pub fn lock_on_connect(&self) -> bool {
+        self.lock_on_connect.load(Ordering::Acquire)
     }
 
     pub async fn set_capabilities(&self, capabilities: HostCapabilities) {
@@ -681,6 +918,8 @@ impl Host {
                     caps,
                     connection,
                     is_relay,
+                    self.lock_on_connect.load(Ordering::Acquire),
+                    self.remote_lock.clone(),
                 )
                 .await
             }
@@ -1106,6 +1345,8 @@ async fn serve_desktop(
     caps: HostCapabilities,
     connection: Connection,
     is_relay: bool,
+    lock_on_connect: bool,
+    remote_lock: Arc<RemoteSessionLockController>,
 ) -> Result<()> {
     let ClientDesktopMsg::Start { sharp_444, vdd } =
         timeout(Duration::from_secs(5), read_frame(&mut recv)).await??
@@ -1171,6 +1412,27 @@ async fn serve_desktop(
     let mut host_locked = host_lock_rx.as_ref().is_some_and(|rx| *rx.borrow());
     #[cfg(not(target_os = "windows"))]
     let host_locked = false;
+    let initial_os_locked = if config.mock {
+        false
+    } else {
+        host_locked || miryn_media::desktop_state::is_desktop_locked()
+    };
+    let mut remote_gate = RemoteLockGate::on_session_start(
+        lock_on_connect && !config.mock,
+        initial_os_locked,
+        Instant::now(),
+        miryn_media::desktop_state::lock_workstation,
+    );
+    if remote_gate.is_blocked() {
+        tracing::info!(
+            mode = ?remote_gate.status().mode,
+            "remote desktop connected; waiting for local unlock before enabling remote control"
+        );
+    }
+    let (local_cmd_tx, mut local_cmd_rx) = mpsc::channel::<LocalLockCommand>(8);
+    let _lock_guard = remote_lock.attach(local_cmd_tx, remote_gate.status());
+    let (gate_locked_tx, mut gate_locked_rx) = watch::channel(remote_gate.is_blocked());
+    let clipboard_gate_rx = gate_locked_tx.subscribe();
     write_desktop_message(&mut send, &HostDesktopMsg::Displays(displays.list())).await?;
     let mut abr = AdaptiveBitrate::new(is_relay);
     let bitrate_scale = Arc::new(AtomicU16::new(abr.scale_pct()));
@@ -1217,72 +1479,139 @@ async fn serve_desktop(
         biased;
         result = &mut writer => (result, true),
         result = async {
+            let mut lock_poll = time::interval(Duration::from_millis(200));
+            lock_poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
             loop {
-                #[cfg(target_os = "windows")]
                 let message = {
-                    // Keep the frame read alive across topology and OS lock notifications.
+                    // Keep the frame read alive across topology, OS lock, and local-unlock notifications.
                     let incoming = read_frame(&mut recv);
                     tokio::pin!(incoming);
                     loop {
+                        #[cfg(target_os = "windows")]
+                        let display_failure_fut = async {
+                            match display_failures.as_mut() {
+                                Some(failures) => failures.changed().await,
+                                None => std::future::pending().await,
+                            }
+                        };
+                        #[cfg(not(target_os = "windows"))]
+                        let display_failure_fut = std::future::pending::<Result<(), watch::error::RecvError>>();
+
+                        #[cfg(target_os = "windows")]
+                        let host_lock_fut = async {
+                            match host_lock_rx.as_mut() {
+                                Some(rx) => rx.changed().await,
+                                None => std::future::pending().await,
+                            }
+                        };
+                        #[cfg(not(target_os = "windows"))]
+                        let host_lock_fut = std::future::pending::<Result<(), watch::error::RecvError>>();
+
                         tokio::select! {
                             message = &mut incoming => break message?,
-                            result = async {
-                                match display_failures.as_mut() {
-                                    Some(failures) => failures.changed().await,
-                                    None => std::future::pending().await,
+                            Some(cmd) = local_cmd_rx.recv() => {
+                                match cmd {
+                                    LocalLockCommand::Unlock => {
+                                        let was_blocked = remote_gate.is_blocked();
+                                        if remote_gate.unlock_local() {
+                                            tracing::info!("remote session unlocked locally by host user");
+                                            remote_lock.publish(remote_gate.status());
+                                            let _ = gate_locked_tx.send_replace(false);
+                                            if was_blocked {
+                                                keyframe_requests.send_modify(|value| *value = value.wrapping_add(1));
+                                            }
+                                        }
+                                    }
+                                    LocalLockCommand::Reject => {
+                                        tracing::info!("remote session rejected during local unlock gate");
+                                        bail!("被控端拒绝解锁，已断开远程控制");
+                                    }
                                 }
-                            } => {
-                                if result.is_err() {
-                                    display_failures = None;
-                                    continue;
+                            }
+                            _ = lock_poll.tick(), if remote_gate.needs_poll() => {
+                                let os_locked = miryn_media::desktop_state::is_desktop_locked();
+                                #[cfg(target_os = "windows")]
+                                {
+                                    if os_locked && !host_locked {
+                                        release_input(&mut input, &mut pressed).await;
+                                    }
+                                    host_locked = os_locked;
                                 }
-                                let failed_output = display_failures
-                                    .as_mut()
-                                    .and_then(|failures| failures.borrow_and_update().clone());
-                                if !host_locked {
-                                    if let Some(output) = failed_output {
-                                        if let Ok(physical) = crate::capture::windows_displays().await {
-                                            if displays.recover_disconnected_display(&output, physical) {
-                                                release_input(&mut input, &mut pressed).await;
-                                                let target = displays.target();
-                                                input.select_display(target.region.clone());
-                                                selected.send_replace(target);
-                                                replies.send(HostDesktopMsg::Displays(displays.list())).await?;
+                                let was_blocked = remote_gate.is_blocked();
+                                if remote_gate.observe_os_lock(os_locked, Instant::now()) {
+                                    let now_blocked = remote_gate.is_blocked();
+                                    tracing::info!(mode = ?remote_gate.status().mode, os_locked, "remote session lock gate transitioned");
+                                    remote_lock.publish(remote_gate.status());
+                                    let _ = gate_locked_tx.send_replace(now_blocked);
+                                    if was_blocked && !now_blocked {
+                                        keyframe_requests.send_modify(|value| *value = value.wrapping_add(1));
+                                    }
+                                }
+                            }
+                            result = display_failure_fut => {
+                                #[cfg(target_os = "windows")]
+                                {
+                                    if result.is_err() {
+                                        display_failures = None;
+                                        continue;
+                                    }
+                                    let failed_output = display_failures
+                                        .as_mut()
+                                        .and_then(|failures| failures.borrow_and_update().clone());
+                                    if !host_locked && !remote_gate.is_blocked() {
+                                        if let Some(output) = failed_output {
+                                            if let Ok(physical) = crate::capture::windows_displays().await {
+                                                if displays.recover_disconnected_display(&output, physical) {
+                                                    release_input(&mut input, &mut pressed).await;
+                                                    let target = displays.target();
+                                                    input.select_display(target.region.clone());
+                                                    selected.send_replace(target);
+                                                    replies.send(HostDesktopMsg::Displays(displays.list())).await?;
+                                                }
                                             }
                                         }
                                     }
                                 }
+                                #[cfg(not(target_os = "windows"))]
+                                let _ = result;
                             }
-                            result = async {
-                                match host_lock_rx.as_mut() {
-                                    Some(rx) => rx.changed().await,
-                                    None => std::future::pending().await,
+                            result = host_lock_fut => {
+                                #[cfg(target_os = "windows")]
+                                {
+                                    if result.is_err() {
+                                        host_lock_rx = None;
+                                        continue;
+                                    }
+                                    let now_locked = host_lock_rx
+                                        .as_mut()
+                                        .is_some_and(|rx| *rx.borrow_and_update());
+                                    if now_locked && !host_locked {
+                                        tracing::info!("host desktop locked; releasing remote input");
+                                        release_input(&mut input, &mut pressed).await;
+                                    }
+                                    host_locked = now_locked;
+                                    let was_blocked = remote_gate.is_blocked();
+                                    if remote_gate.observe_os_lock(now_locked, Instant::now()) {
+                                        let now_blocked = remote_gate.is_blocked();
+                                        remote_lock.publish(remote_gate.status());
+                                        let _ = gate_locked_tx.send_replace(now_blocked);
+                                        if was_blocked && !now_blocked {
+                                            keyframe_requests.send_modify(|value| *value = value.wrapping_add(1));
+                                        }
+                                    }
                                 }
-                            } => {
-                                if result.is_err() {
-                                    host_lock_rx = None;
-                                    continue;
-                                }
-                                let now_locked = host_lock_rx
-                                    .as_mut()
-                                    .is_some_and(|rx| *rx.borrow_and_update());
-                                if now_locked && !host_locked {
-                                    tracing::info!("host desktop locked; releasing remote input");
-                                    release_input(&mut input, &mut pressed).await;
-                                }
-                                host_locked = now_locked;
+                                #[cfg(not(target_os = "windows"))]
+                                let _ = result;
                             }
                         }
                     }
                 };
-                #[cfg(not(target_os = "windows"))]
-                let message = read_frame(&mut recv).await?;
                 match message {
                     ClientDesktopMsg::Stop => return Ok(()),
                     ClientDesktopMsg::Start { .. } => bail!("desktop already started"),
                     ClientDesktopMsg::SetOptions(next) => {
                         if next.privacy_curtain { release_input(&mut input, &mut pressed).await; }
-                        if !host_locked && displays.resolution.is_none() && next.vdd != options.borrow().vdd {
+                        if !host_locked && !remote_gate.is_blocked() && displays.resolution.is_none() && next.vdd != options.borrow().vdd {
                             displays.set_legacy(next.vdd, &config).await?;
                             let target = displays.target();
                             input.select_display(target.region.clone());
@@ -1291,7 +1620,7 @@ async fn serve_desktop(
                         options.send_replace(next);
                     }
                     ClientDesktopMsg::Input(event) => {
-                        let blocked = view_only || options.borrow().privacy_curtain || host_locked;
+                        let blocked = view_only || options.borrow().privacy_curtain || host_locked || remote_gate.is_blocked();
                         apply_desktop_input(&mut input, &mut pressed, event, blocked).await;
                     }
                     ClientDesktopMsg::SetViewOnly(flag) => {
@@ -1309,7 +1638,7 @@ async fn serve_desktop(
                         }
                     }
                     ClientDesktopMsg::Clipboard(text) => {
-                        if caps.clipboard && text.len() <= MAX_CLIPBOARD_BYTES && !config.mock {
+                        if caps.clipboard && text.len() <= MAX_CLIPBOARD_BYTES && !config.mock && !remote_gate.is_blocked() {
                             clipboard.send(text).await?;
                         }
                     }
@@ -1327,7 +1656,7 @@ async fn serve_desktop(
                     message @ (ClientDesktopMsg::SetVirtualResolution { .. }
                         | ClientDesktopMsg::ExtendVirtualDisplay { .. }
                         | ClientDesktopMsg::ClearVirtualResolution
-                        | ClientDesktopMsg::RemoveVirtualDisplay) if !view_only && !host_locked =>
+                        | ClientDesktopMsg::RemoveVirtualDisplay) if !view_only && !host_locked && !remote_gate.is_blocked() =>
                     {
                         let remove = matches!(message, ClientDesktopMsg::RemoveVirtualDisplay);
                         let (mode, extend) = match message {
@@ -1368,7 +1697,7 @@ async fn serve_desktop(
             let mut frame_id = 0;
             let mut target = initial_target;
             #[cfg(target_os = "windows")]
-            let mut last_encoded: Option<(Arc<CaptureTarget>, DesktopOptions, CodecPreference, u64)> = None;
+            let mut last_encoded: Option<(Arc<CaptureTarget>, DesktopOptions, CodecPreference, u64, bool)> = None;
             #[cfg(target_os = "linux")]
             let mut last_privacy = false;
             loop {
@@ -1378,6 +1707,7 @@ async fn serve_desktop(
                     result = selecting.changed() => result?,
                     result = encoding.changed() => result?,
                     result = keyframes.changed() => result?,
+                    result = gate_locked_rx.changed() => result?,
                 }
                 let next = selecting.borrow_and_update().clone();
                 if !Arc::ptr_eq(&target, &next) {
@@ -1386,21 +1716,30 @@ async fn serve_desktop(
                 }
                 let current = *capturing.borrow_and_update();
                 let preference = *encoding.borrow_and_update();
-                // Pace fast frames from their start time. An over-budget capture can
-                // immediately begin the next frame when the network queue has room.
-                next_capture = time::Instant::now() + preference.frame_interval();
+                let gate_locked = *gate_locked_rx.borrow_and_update();
+                let effective_privacy = current.privacy_curtain || gate_locked;
+                // Pace fast frames from their start time. While waiting on remote-lock
+                // placeholder frames, keep a low-overhead 500ms keepalive cadence and
+                // wake immediately via `gate_locked_rx.changed()` on unlock.
+                next_capture = time::Instant::now()
+                    + if gate_locked && !current.privacy_curtain {
+                        Duration::from_millis(500)
+                    } else {
+                        preference.frame_interval()
+                    };
                 let _keyframe_request = *keyframes.borrow_and_update();
                 #[cfg(target_os = "windows")]
-                let force_keyframe = last_encoded.as_ref().is_none_or(|(source, options, codec, request)| {
+                let force_keyframe = last_encoded.as_ref().is_none_or(|(source, options, codec, request, was_gate_locked)| {
                     !Arc::ptr_eq(source, &target)
-                        || (*options, *codec, *request) != (current, preference, _keyframe_request)
+                        || (*options, *codec, *request, *was_gate_locked)
+                            != (current, preference, _keyframe_request, gate_locked)
                 });
                 #[cfg(target_os = "linux")]
                 if last_privacy != current.privacy_curtain {
                     capture.privacy(current.privacy_curtain, &primary).await;
                     last_privacy = current.privacy_curtain;
                 }
-                let Some(frame) = capture.next(current.sharp_444, current.privacy_curtain, CaptureVideo {
+                let Some(frame) = capture.next(current.sharp_444, effective_privacy, CaptureVideo {
                     target_fps: preference.fps,
                     #[cfg(target_os = "windows")]
                     prefer_h264: preference.prefer_h264,
@@ -1413,7 +1752,7 @@ async fn serve_desktop(
                 };
                 #[cfg(target_os = "windows")]
                 {
-                    last_encoded = Some((target.clone(), current, preference, _keyframe_request));
+                    last_encoded = Some((target.clone(), current, preference, _keyframe_request, gate_locked));
                 }
                 frame_id += 1;
                 frames.send((target.clone(), preference, DesktopFrame {
@@ -1430,6 +1769,9 @@ async fn serve_desktop(
             loop {
                 tokio::select! {
                     Some(text) = writes.recv() => {
+                        if *clipboard_gate_rx.borrow() {
+                            continue;
+                        }
                         #[cfg(target_os = "windows")]
                         if clipboard_lock_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
                             continue;
@@ -1440,6 +1782,9 @@ async fn serve_desktop(
                         }
                     }
                     _ = clipboard_tick.tick() => {
+                        if *clipboard_gate_rx.borrow() {
+                            continue;
+                        }
                         #[cfg(target_os = "windows")]
                         if clipboard_lock_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
                             continue;
@@ -1510,7 +1855,7 @@ async fn apply_desktop_input(
     }
     match input.inject(&event).await {
         Ok(()) => track_input(pressed, event),
-        Err(error) => tracing::debug!(%error, "desktop input failed"),
+        Err(error) => tracing::warn!(%error, "desktop input injection failed"),
     }
 }
 
@@ -1636,5 +1981,64 @@ mod tests {
 
         let relay = AdaptiveBitrate::new(true);
         assert_eq!(relay.scale_pct(), 75);
+    }
+
+    #[test]
+    fn remote_lock_gate_system_lock_and_unlock_flow() {
+        let t0 = Instant::now();
+        let mut gate = RemoteLockGate::on_session_start(true, false, t0, || Ok(()));
+        assert!(gate.is_blocked());
+        assert_eq!(gate.status().mode, RemoteSessionLockMode::SystemLock);
+        // Before Windows lock engages (still unlocked at 500ms), remains blocked in EngagingSystemLock.
+        assert!(!gate.observe_os_lock(false, t0 + Duration::from_millis(500)));
+        assert!(gate.is_blocked());
+        // Once OS lock engages (Winlogon active), transitions to LockedBySystem.
+        assert!(gate.observe_os_lock(true, t0 + Duration::from_millis(700)));
+        assert!(gate.is_blocked());
+        assert_eq!(gate.status().mode, RemoteSessionLockMode::SystemLock);
+        // Once local user unlocks Windows, transitions to Unlocked.
+        assert!(gate.observe_os_lock(false, t0 + Duration::from_secs(5)));
+        assert!(!gate.is_blocked());
+        assert_eq!(gate.status().mode, RemoteSessionLockMode::Unlocked);
+    }
+
+    #[test]
+    fn remote_lock_gate_falls_back_when_os_lock_fails_or_times_out() {
+        let t0 = Instant::now();
+        // Immediate OS lock failure -> LocalFallback immediately.
+        let mut gate = RemoteLockGate::on_session_start(true, false, t0, || {
+            anyhow::bail!("policy disabled LockWorkStation")
+        });
+        assert!(gate.is_blocked());
+        assert_eq!(gate.status().mode, RemoteSessionLockMode::LocalFallback);
+        assert!(gate.unlock_local());
+        assert!(!gate.is_blocked());
+
+        // OS lock returns Ok(()) but never locks within 3s -> LocalFallback.
+        let mut delayed = RemoteLockGate::on_session_start(true, false, t0, || Ok(()));
+        assert!(delayed.observe_os_lock(false, t0 + Duration::from_secs(4)));
+        assert!(delayed.is_blocked());
+        assert_eq!(delayed.status().mode, RemoteSessionLockMode::LocalFallback);
+        assert!(delayed.unlock_local());
+        assert!(!delayed.is_blocked());
+    }
+
+    #[test]
+    fn remote_lock_gate_respects_already_locked_and_disabled() {
+        let t0 = Instant::now();
+        let mut locked_calls = 0;
+        let mut already = RemoteLockGate::on_session_start(true, true, t0, || {
+            locked_calls += 1;
+            Ok(())
+        });
+        assert_eq!(locked_calls, 0);
+        assert!(already.is_blocked());
+        assert!(already.observe_os_lock(false, t0 + Duration::from_secs(2)));
+        assert!(!already.is_blocked());
+
+        let disabled = RemoteLockGate::on_session_start(false, false, t0, || {
+            panic!("must not call lock_os when disabled");
+        });
+        assert!(!disabled.is_blocked());
     }
 }

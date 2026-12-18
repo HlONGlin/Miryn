@@ -20,16 +20,31 @@ function position(event: PointerEvent<HTMLCanvasElement>, clamp: boolean): Deskt
   return { MouseMove: { x: normalize(x), y: normalize(y), normalized: true } };
 }
 
-export function useRemoteInput(deviceId: string, enabled: boolean, locked: boolean, unlock: () => void) {
+export function useRemoteInput(
+  deviceId: string,
+  enabled: boolean,
+  locked: boolean,
+  unlock: () => void,
+  onError?: (error: unknown) => void,
+) {
   const pending = useRef<DesktopInput>();
   const moving = useRef(false);
   const writes = useRef(Promise.resolve());
   const keys = useRef(new Set<string>());
   const pressed = useRef(new Set<MouseButton>());
+  const lastErrorAt = useRef(0);
 
   function send(event: DesktopInput) {
     const result = writes.current.then(() => bridge.desktopInput(event, deviceId));
-    writes.current = result.catch(() => {});
+    writes.current = result.catch((error) => {
+      if (onError) {
+        const now = Date.now();
+        if (now - lastErrorAt.current >= 3000) {
+          lastErrorAt.current = now;
+          onError(error);
+        }
+      }
+    });
     return writes.current;
   }
 
@@ -59,7 +74,11 @@ export function useRemoteInput(deviceId: string, enabled: boolean, locked: boole
     if (down) {
       if (!point) return;
       event.currentTarget.focus({ preventScroll: true });
-      event.currentTarget.setPointerCapture(event.pointerId);
+      try {
+        event.currentTarget.setPointerCapture(event.pointerId);
+      } catch {
+        // Some WebViews reject pointer capture for non-primary or synthetic events; keep clicking functional.
+      }
       pressed.current.add(button);
     } else if (!pressed.current.delete(button)) return;
     event.preventDefault();

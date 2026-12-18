@@ -211,3 +211,27 @@ test('bulk selection publishes once before the first job starts', async () => {
   await settle();
   assert.equal(items.filter(item => item.status === 'complete').length, 100);
 });
+
+test('renderer reports blackout transitions for remote lock screen and resumes on decoded frame', () => {
+  const transitions = [];
+  let callbacks;
+  globalThis.VideoDecoder = class {
+    constructor(opts) { callbacks = opts; }
+    configure() { this.state = 'configured'; }
+    decode() {}
+    close() { this.state = 'closed'; }
+  };
+  globalThis.EncodedVideoChunk = class {};
+  const renderer = new CanvasVideoRenderer({ width: 2, height: 2, style: { setProperty() {} } }, {
+    drawImage() {}, fillRect() {},
+  }, {
+    onBlackoutChange: (blackout) => transitions.push(blackout),
+  });
+  renderer.pushFrame(packet(0));
+  renderer.pushFrame(packet(0));
+  renderer.pushFrame(packet(3));
+  callbacks.output({ displayWidth: 2, displayHeight: 2, timestamp: 0, close() {} });
+  renderer.pushFrame(packet(0));
+  assert.deepEqual(transitions, [true, false, true]);
+  renderer.dispose();
+});

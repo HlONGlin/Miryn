@@ -83,6 +83,10 @@ pub struct CaptureConfig {
     pub height: u32,
     pub fps: u32,
     pub mock: bool,
+    /// When enabled (default on desktop hosts), establishing a remote desktop
+    /// session locks the controlled workstation and blocks remote input/frames
+    /// until the local user unlocks the machine (or confirms in-app fallback).
+    pub lock_on_connect: bool,
     #[cfg(target_os = "linux")]
     pub display: String,
     #[cfg(target_os = "linux")]
@@ -96,6 +100,7 @@ impl Default for CaptureConfig {
             height: 2160,
             fps: 120,
             mock: false,
+            lock_on_connect: cfg!(not(target_os = "android")),
             #[cfg(target_os = "linux")]
             display: ":0".into(),
             #[cfg(target_os = "linux")]
@@ -117,6 +122,7 @@ impl HostConfig {
             width: number("MIRYN_CAPTURE_WIDTH", 3840, 16, 5120)?,
             height: number("MIRYN_CAPTURE_HEIGHT", 2160, 16, 2880)?,
             fps: number("MIRYN_CAPTURE_FPS", 120, 1, 120)?,
+            lock_on_connect: env_bool("MIRYN_LOCK_ON_CONNECT", cfg!(not(target_os = "android"))),
             #[cfg(target_os = "linux")]
             display: env::var("MIRYN_DISPLAY").unwrap_or_else(|_| ":0".into()),
             #[cfg(target_os = "linux")]

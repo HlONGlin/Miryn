@@ -27,7 +27,7 @@ export function EcoSwitch({ kind }: { kind: MeshKind }) {
 }
 
 export function SettingsView() {
-  const { chrome, theme, toggleTheme, prefs, togglePref, notify, importWireGuard } = useMirynStore();
+  const { chrome, theme, toggleTheme, prefs, togglePref, lockOnConnect, toggleLockOnConnect, notify, importWireGuard } = useMirynStore();
   const [conf, setConf] = useState('');
   const [importing, setImporting] = useState(false);
   const [importError, setImportError] = useState('');
@@ -206,6 +206,16 @@ export function SettingsView() {
               <div className="setting-desc">{autostart.detail}</div>
             </div>
             <Switch on={autostart.enabled} label="开机自启动" onClick={() => void toggleAutostart()} />
+          </div>
+        </div>}
+
+        {!isAndroid && <div className="panel-card">
+          <div className="setting-row" style={{"padding":0,"border":"none"}}>
+            <div>
+              <div className="setting-title">远程连接后自动锁屏（需本地解锁）</div>
+              <div className="setting-desc">参考 ToDesk 安全机制：建立远程桌面连接后自动锁定本机屏幕，须在本机解锁后才开放画面与键鼠操作；若系统锁屏受限，则自动切换为应用内本地确认/PIN 解锁</div>
+            </div>
+            <Switch on={lockOnConnect} label="远程连接后自动锁屏" onClick={() => void toggleLockOnConnect()} />
           </div>
         </div>}
 

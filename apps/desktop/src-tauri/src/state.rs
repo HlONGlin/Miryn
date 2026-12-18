@@ -28,7 +28,7 @@ use miryn_host::{
         discover_lan_peers, discover_subnet_peers, local_lan_ipv4s, probe_discovery_ips,
         usable_discovery_ip, LanDiscoveredPeer,
     },
-    session::Host,
+    session::{Host, RemoteSessionLockMode, RemoteSessionLockStatus},
 };
 use miryn_media::{
     capture::mock::MockCapturer,
@@ -323,6 +323,7 @@ pub struct ConnectionConfig {
     pub access_key: String,
     pub api_token: String,
     pub host_enabled: bool,
+    pub lock_on_connect: bool,
     pub wireguard_conf: Option<String>,
     #[serde(default)]
     pub public_room_peer: Option<String>,
@@ -348,6 +349,7 @@ impl Default for ConnectionConfig {
             access_key: String::new(),
             api_token: String::new(),
             host_enabled: true,
+            lock_on_connect: cfg!(not(target_os = "android")),
             wireguard_conf: None,
             public_room_peer: None,
             last_room_engine: None,
@@ -411,6 +413,7 @@ struct EmbeddedHost {
     port: u16,
     host: Host,
     task: tauri::async_runtime::JoinHandle<()>,
+    lock_watcher: tauri::async_runtime::JoinHandle<()>,
 }
 
 const LAN_PEER_TTL: Duration = Duration::from_secs(25);
@@ -570,6 +573,7 @@ pub struct PoolPeerProbe {
 impl Drop for EmbeddedHost {
     fn drop(&mut self) {
         self.task.abort();
+        self.lock_watcher.abort();
     }
 }
 
@@ -892,7 +896,7 @@ impl AppState {
             self.close_public_room().await;
             drop(running.take());
             let host = self.prepare_host(&config)?;
-            *running = Some(start_host(host));
+            *running = Some(start_host(&self.app, host));
         }
         if config.eco_switches.wireguard {
             let mut tunnel = self.wireguard.lock().await;
@@ -1592,6 +1596,50 @@ impl AppState {
         config.eco_switches
     }
 
+    pub async fn set_lock_on_connect(&self, enabled: bool) -> Result<()> {
+        let mut current = self.config.lock().await;
+        if current.lock_on_connect == enabled {
+            return Ok(());
+        }
+        let mut next = current.clone();
+        next.lock_on_connect = enabled;
+        self.save_config(&next)?;
+        *current = next;
+        if let Some(running) = self.host.lock().await.as_ref() {
+            running.host.set_lock_on_connect(enabled);
+        }
+        Ok(())
+    }
+
+    pub async fn remote_session_lock_status(&self) -> RemoteSessionLockStatus {
+        match self.host.lock().await.as_ref() {
+            Some(running) => running.host.remote_lock_controller().status(),
+            None => RemoteSessionLockStatus::idle(),
+        }
+    }
+
+    pub async fn unlock_remote_session(&self) -> Result<()> {
+        let controller = self
+            .host
+            .lock()
+            .await
+            .as_ref()
+            .map(|running| running.host.remote_lock_controller())
+            .context("本机远控服务未运行")?;
+        controller.unlock_local()
+    }
+
+    pub async fn reject_remote_session(&self) -> Result<()> {
+        let controller = self
+            .host
+            .lock()
+            .await
+            .as_ref()
+            .map(|running| running.host.remote_lock_controller())
+            .context("本机远控服务未运行")?;
+        controller.reject_session()
+    }
+
     pub async fn set_host_enabled(&self, enabled: bool) -> Result<()> {
         let mut current = self.config.lock().await;
         let mut next = current.clone();
@@ -1884,7 +1932,7 @@ impl AppState {
                 auth.refresh_temp_password();
             }
             drop(auth);
-            *running = Some(start_host((host, port)));
+            *running = Some(start_host(&self.app, (host, port)));
         }
         if let Some(tunnel) = self.wireguard.lock().await.as_ref() {
             tunnel.set_host_port(running.as_ref().map(|host| host.port));
@@ -1894,6 +1942,7 @@ impl AppState {
 
     fn prepare_host(&self, config: &ConnectionConfig) -> Result<(Host, u16)> {
         let mut capture = CaptureConfig::default();
+        capture.lock_on_connect = config.lock_on_connect;
         #[cfg(target_os = "linux")]
         {
             capture.display = std::env::var("MIRYN_DISPLAY")
@@ -1903,8 +1952,6 @@ impl AppState {
                 .or_else(|| std::env::var_os("XAUTHORITY"))
                 .map(PathBuf::from);
         }
-        #[cfg(not(target_os = "linux"))]
-        let capture = std::mem::take(&mut capture);
         let lan_ips = local_addresses();
         let config = HostConfig {
             server_url: config.server_url.clone(),
@@ -2653,14 +2700,37 @@ impl AppState {
     }
 }
 
-fn start_host((host, port): (Host, u16)) -> EmbeddedHost {
+fn start_host(app: &AppHandle, (host, port): (Host, u16)) -> EmbeddedHost {
     let worker = host.clone();
     let task = tauri::async_runtime::spawn(async move {
         if let Err(error) = worker.run().await {
             tracing::warn!(%error, "embedded host stopped");
         }
     });
-    EmbeddedHost { port, host, task }
+    let app_handle = app.clone();
+    let mut lock_rx = host.remote_lock_controller().subscribe();
+    let lock_watcher = tauri::async_runtime::spawn(async move {
+        while lock_rx.changed().await.is_ok() {
+            let status = lock_rx.borrow_and_update().clone();
+            let _ = app_handle.emit("remote-session-lock-changed", &status);
+            #[cfg(not(target_os = "android"))]
+            if status.locked
+                && status.mode == RemoteSessionLockMode::LocalFallback
+                && !miryn_media::desktop_state::is_desktop_locked()
+            {
+                let window_handle = app_handle.clone();
+                let _ = app_handle.run_on_main_thread(move || {
+                    crate::tray::restore(&window_handle);
+                });
+            }
+        }
+    });
+    EmbeddedHost {
+        port,
+        host,
+        task,
+        lock_watcher,
+    }
 }
 
 fn load_connection_config(dir: &Path) -> Result<ConnectionConfig> {

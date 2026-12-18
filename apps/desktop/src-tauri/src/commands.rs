@@ -18,6 +18,7 @@ use miryn_host::{
         ClientDesktopMsg, DesktopOptions, DisplayInfo, QuicIo, RemoteFileEntry, STREAM_TAG_FILE,
         STREAM_TAG_FILE_DOWNLOAD, STREAM_TAG_FILE_LIST, STREAM_TAG_SSH,
     },
+    session::RemoteSessionLockStatus,
 };
 use miryn_media::{
     capture::{create_capturer, mock::MockCapturer},
@@ -287,6 +288,7 @@ pub struct Bootstrap {
     #[serde(skip_serializing_if = "Option::is_none")]
     api_token: Option<String>,
     host_enabled: bool,
+    lock_on_connect: bool,
     host_running: bool,
     host_quic_port: Option<u16>,
     host_certificate_sha256: Option<String>,
@@ -341,6 +343,7 @@ async fn bootstrap(state: &AppState) -> Bootstrap {
         access_key: Some(config.access_key),
         api_token: Some(config.api_token),
         host_enabled: config.host_enabled,
+        lock_on_connect: config.lock_on_connect,
         host_running: host_quic_port.is_some(),
         host_quic_port,
         host_certificate_sha256: state.host_certificate_sha256().await,
@@ -537,6 +540,51 @@ pub async fn set_host_enabled(state: State<'_, AppState>, enabled: bool) -> Ipc<
         let _ = crate::android::set_capture(false);
     }
     Ok(bootstrap(&state).await)
+}
+
+#[tauri::command]
+pub async fn set_lock_on_connect(state: State<'_, AppState>, enabled: bool) -> Ipc<Bootstrap> {
+    require_unlocked(&state).await?;
+    state
+        .set_lock_on_connect(enabled)
+        .await
+        .map_err(display_error)?;
+    Ok(bootstrap(&state).await)
+}
+
+#[tauri::command]
+pub async fn get_remote_session_lock_status(
+    state: State<'_, AppState>,
+) -> Ipc<RemoteSessionLockStatus> {
+    Ok(state.remote_session_lock_status().await)
+}
+
+#[tauri::command]
+pub async fn unlock_remote_session(
+    state: State<'_, AppState>,
+    pin: Option<String>,
+) -> Ipc<()> {
+    if miryn_media::desktop_state::is_desktop_locked() {
+        return Err("系统桌面处于锁屏状态，请先在系统锁屏界面本地解锁".into());
+    }
+    let lock_status = state.client_lock.status().await;
+    if lock_status.has_pin {
+        let supplied = pin.unwrap_or_default();
+        let valid = state
+            .client_lock
+            .verify(supplied)
+            .await
+            .map_err(display_error)?;
+        if !valid {
+            return Err("PIN 不正确，远程控制仍处于锁定状态".into());
+        }
+    }
+    state.unlock_remote_session().await.map_err(display_error)
+}
+
+#[tauri::command]
+pub async fn reject_remote_session(state: State<'_, AppState>) -> Ipc<()> {
+    state.reject_remote_session().await.map_err(display_error)
 }
 
 #[tauri::command]
@@ -1079,15 +1127,18 @@ pub async fn send_desktop_input(
     event: InputEvent,
     device_id: Option<String>,
 ) -> Ipc<()> {
-    let active = state.desktop.lock().await;
     require_unlocked(&state).await?;
-    let Some(ActiveDesktop::Remote(remote)) = active.as_ref() else {
-        return Err("远端桌面会话未启动".into());
+    let sender = {
+        let active = state.desktop.lock().await;
+        let Some(ActiveDesktop::Remote(remote)) = active.as_ref() else {
+            return Err("远端桌面会话未启动".into());
+        };
+        if device_id.as_ref().is_some_and(|id| id != &remote.device_id) {
+            return Err("桌面目标已变更".into());
+        }
+        remote.input_sender()
     };
-    if device_id.as_ref().is_some_and(|id| id != &remote.device_id) {
-        return Err("桌面目标已变更".into());
-    }
-    remote.send_input(event).await.map_err(display_error)
+    sender.send_input(event).await.map_err(display_error)
 }
 
 #[tauri::command]

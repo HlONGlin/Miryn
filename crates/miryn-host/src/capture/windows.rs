@@ -51,7 +51,6 @@ pub(super) struct NativeCapture {
     dimensions: (u32, u32),
     control: control::Sender<Option<CaptureSource>>,
     raw: watch::Receiver<CaptureState>,
-    locked: watch::Receiver<bool>,
     display_failures: watch::Receiver<Option<String>>,
     encoder: mpsc::Sender<Request>,
     polling: Option<(u64, u32)>,
@@ -96,8 +95,9 @@ struct Request {
 }
 
 impl NativeCapture {
-    pub(super) fn new() -> Result<Self> {
+    pub(super) fn new(lock_tx: Arc<watch::Sender<bool>>) -> Result<Self> {
         let initial_locked = is_desktop_locked();
+        update_lock_watch(&lock_tx, initial_locked);
         let initial = (!initial_locked)
             .then(|| DxgiCapturer::new().ok())
             .flatten();
@@ -119,7 +119,6 @@ impl NativeCapture {
             CaptureState::Pending
         };
         let (latest, raw) = watch::channel(initial_state);
-        let (lock_tx, locked) = watch::channel(initial_locked);
         let (failed, display_failures) = watch::channel(None);
         let (encoder, mut requests) = mpsc::channel::<Request>(1);
         thread::Builder::new()
@@ -138,7 +137,6 @@ impl NativeCapture {
             dimensions,
             control,
             raw,
-            locked,
             display_failures,
             encoder,
             polling: None,
@@ -157,10 +155,6 @@ impl NativeCapture {
 
     pub(super) fn display_failures(&self) -> watch::Receiver<Option<String>> {
         self.display_failures.clone()
-    }
-
-    pub(super) fn lock_state(&self) -> watch::Receiver<bool> {
-        self.locked.clone()
     }
 
     pub(super) fn select(&mut self, output: Option<String>, resolution: Option<(u32, u32)>) {
@@ -277,7 +271,7 @@ fn capture_loop(
     initial: Option<DxgiCapturer>,
     control: control::Receiver<Option<CaptureSource>>,
     latest: watch::Sender<CaptureState>,
-    lock_tx: watch::Sender<bool>,
+    lock_tx: Arc<watch::Sender<bool>>,
     failed: watch::Sender<Option<String>>,
 ) {
     let _high_res_timer = HighResTimer::enable();
@@ -733,7 +727,8 @@ mod tests {
 
     #[test]
     fn placeholder_emits_on_enter_suppresses_within_keepalive_and_honors_force() -> Result<()> {
-        let mut capture = NativeCapture::new()?;
+        let (lock_tx, _lock_rx) = watch::channel(false);
+        let mut capture = NativeCapture::new(Arc::new(lock_tx))?;
         let first = capture
             .emit_placeholder((1280, 720), false)
             .expect("first lock transition must emit a black frame immediately");

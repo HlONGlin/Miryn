@@ -135,6 +135,10 @@ pub(crate) struct Capture {
     jpeg_scratch: JpegScratch,
     #[cfg(target_os = "windows")]
     native: Option<windows::NativeCapture>,
+    #[cfg(target_os = "windows")]
+    selected_output: Option<String>,
+    #[cfg(target_os = "windows")]
+    lock_tx: std::sync::Arc<tokio::sync::watch::Sender<bool>>,
     #[cfg(target_os = "linux")]
     ffmpeg: Option<((bool, u32), x11::Ffmpeg)>,
     #[cfg(target_os = "linux")]
@@ -152,13 +156,21 @@ impl Capture {
     pub(crate) fn new(config: CaptureConfig) -> Self {
         let dimensions = (config.width, config.height);
         let mock = MockCapturer::new(dimensions.0, dimensions.1);
+        #[cfg(target_os = "windows")]
+        let lock_tx = std::sync::Arc::new(tokio::sync::watch::channel(
+            !config.mock && miryn_media::desktop_state::is_desktop_locked(),
+        ).0);
         Self {
             #[cfg(target_os = "windows")]
             native: if config.mock {
                 None
             } else {
-                windows::NativeCapture::new().ok()
+                windows::NativeCapture::new(std::sync::Arc::clone(&lock_tx)).ok()
             },
+            #[cfg(target_os = "windows")]
+            selected_output: None,
+            #[cfg(target_os = "windows")]
+            lock_tx,
             #[cfg(target_os = "linux")]
             ffmpeg: None,
             #[cfg(target_os = "linux")]
@@ -220,9 +232,7 @@ impl Capture {
 
     #[cfg(target_os = "windows")]
     pub(crate) fn lock_state(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
-        self.native
-            .as_ref()
-            .map(windows::NativeCapture::lock_state)
+        (!self.config.mock).then(|| self.lock_tx.subscribe())
     }
 
     pub(crate) fn select_display(
@@ -244,8 +254,11 @@ impl Capture {
             self.retry_at = Instant::now();
         }
         #[cfg(target_os = "windows")]
-        if let Some(native) = &mut self.native {
-            native.select(display.output, resolution);
+        {
+            self.selected_output = display.output.clone();
+            if let Some(native) = &mut self.native {
+                native.select(display.output, resolution);
+            }
         }
     }
 
@@ -294,7 +307,10 @@ impl Capture {
                 None
             } else {
                 if self.native.is_none() {
-                    self.native = windows::NativeCapture::new().ok();
+                    self.native = windows::NativeCapture::new(std::sync::Arc::clone(&self.lock_tx)).ok();
+                    if let Some(native) = &mut self.native {
+                        native.select(self.selected_output.clone(), self.resolution);
+                    }
                 }
                 if let Some(native) = &mut self.native {
                     match native
@@ -305,7 +321,10 @@ impl Capture {
                         Ok(frame) => frame,
                         Err(error) => {
                             tracing::debug!(%error, "Windows capture worker unavailable; restarting");
-                            self.native = windows::NativeCapture::new().ok();
+                            self.native = windows::NativeCapture::new(std::sync::Arc::clone(&self.lock_tx)).ok();
+                            if let Some(native) = &mut self.native {
+                                native.select(self.selected_output.clone(), self.resolution);
+                            }
                             Some(CapturedFrame {
                                 width: dimensions.0,
                                 height: dimensions.1,
@@ -642,6 +661,7 @@ mod tests {
             width: 320,
             height: 180,
             fps: 30,
+            lock_on_connect: false,
             #[cfg(target_os = "linux")]
             display: ":99".into(),
             #[cfg(target_os = "linux")]

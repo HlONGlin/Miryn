@@ -85,6 +85,11 @@ impl ClientLock {
         Ok(true)
     }
 
+    pub(crate) async fn verify(&self, pin: String) -> Result<bool> {
+        let hash = self.session.lock().await.config.pin_hash.clone();
+        verify_pin(hash.as_deref(), pin).await
+    }
+
     pub(crate) async fn set_pin(
         &self,
         pin: String,

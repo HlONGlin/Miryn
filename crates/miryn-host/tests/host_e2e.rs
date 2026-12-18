@@ -128,6 +128,7 @@ impl Fixture {
                     width: 64,
                     height: 48,
                     fps: 10,
+                    lock_on_connect: false,
                     #[cfg(target_os = "linux")]
                     display: ":0".into(),
                     #[cfg(target_os = "linux")]

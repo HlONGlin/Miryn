@@ -3,6 +3,7 @@ import { lazy, Suspense, useEffect, useLayoutEffect } from 'react';
 import { AppLockOverlay } from './components/AppLockOverlay';
 import { BridgeConnectModal } from './components/BridgeConnectModal';
 import { IncomingApprovalModal } from './components/IncomingApprovalModal';
+import { RemoteSessionLockModal } from './components/RemoteSessionLockModal';
 import { CommandPalette } from './components/CommandPalette';
 import { DevicesView } from './components/DevicesView';
 import { Header } from './components/Header';
@@ -150,6 +151,7 @@ export default function App() {
       <NetworkDrawer />
     </>}
     <IncomingApprovalModal />
+    <RemoteSessionLockModal />
     <AppLockOverlay />
     {!lockState.locked && <Toast />}
   </>;

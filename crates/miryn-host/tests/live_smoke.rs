@@ -1069,3 +1069,197 @@ async fn vm_approval_probe() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "Requires live VM miryn-desktop instance with lock_on_connect enabled"]
+async fn vm_lock_on_connect_and_input_e2e() -> Result<()> {
+    use miryn_proto::MouseButton;
+    use std::path::PathBuf;
+
+    let server =
+        env::var("MIRYN_LIVE_SERVER").unwrap_or_else(|_| "http://192.168.1.3:18787".into());
+    let target_id = env::var("MIRYN_LIVE_TARGET_ID").unwrap_or_else(|_| "700001001".into());
+    let access_key =
+        env::var("MIRYN_LIVE_ACCESS_KEY").unwrap_or_else(|_| "vm-test-key-2026".into());
+    let sync_dir = PathBuf::from(env::var("MIRYN_VM_SYNC_DIR")?);
+    fs::create_dir_all(&sync_dir)?;
+    let http = reqwest::Client::new();
+
+    println!("[LOCK-ON-CONNECT 1] Connecting to unlocked VM host {target_id} via {server}...");
+    let conn = connect_remote(&http, &server, "800001003", &target_id, &access_key).await?;
+    let (mut send, mut recv) = conn.open_stream(STREAM_TAG_DESKTOP, 1).await?;
+    write_frame(
+        &mut send,
+        &ClientDesktopMsg::Start {
+            sharp_444: true,
+            vdd: false,
+        },
+    )
+    .await?;
+
+    // Expect the very first frame to be FramePixels::Black (never leak live desktop before local unlock).
+    let first = loop {
+        match timeout(Duration::from_secs(10), read_frame::<_, HostDesktopMsg>(&mut recv))
+            .await
+            .context("waiting for initial locked placeholder frame")??
+        {
+            HostDesktopMsg::Frame(f) => break f,
+            HostDesktopMsg::Displays(list) => {
+                println!("[LOCK-ON-CONNECT 1] Host displays: {} entries", list.len());
+            }
+            _ => {}
+        }
+    };
+    anyhow::ensure!(
+        matches!(first.pixels, FramePixels::Black),
+        "expected FramePixels::Black on connect when lock_on_connect=true, got {:?}",
+        std::mem::discriminant(&first.pixels)
+    );
+    println!(
+        "[LOCK-ON-CONNECT 1] Verified initial Black placeholder frame #{} ({}x{})",
+        first.frame_id, first.width, first.height
+    );
+
+    // Send mouse click & keyboard input while locked — MUST be blocked.
+    write_frame(
+        &mut send,
+        &ClientDesktopMsg::Input(InputEvent::MouseMove {
+            x: 25600,
+            y: 27300,
+            normalized: true,
+        }),
+    )
+    .await?;
+    write_frame(
+        &mut send,
+        &ClientDesktopMsg::Input(InputEvent::MouseButton {
+            button: MouseButton::Left,
+            pressed: true,
+        }),
+    )
+    .await?;
+    write_frame(
+        &mut send,
+        &ClientDesktopMsg::Input(InputEvent::MouseButton {
+            button: MouseButton::Left,
+            pressed: false,
+        }),
+    )
+    .await?;
+    for code in ["KeyB", "KeyL", "KeyO", "KeyC", "KeyK"] {
+        write_frame(
+            &mut send,
+            &ClientDesktopMsg::Input(InputEvent::Key {
+                code: code.into(),
+                pressed: true,
+                ctrl: false,
+                alt: false,
+                shift: true,
+                meta: false,
+            }),
+        )
+        .await?;
+        write_frame(
+            &mut send,
+            &ClientDesktopMsg::Input(InputEvent::Key {
+                code: code.into(),
+                pressed: false,
+                ctrl: false,
+                alt: false,
+                shift: false,
+                meta: false,
+            }),
+        )
+        .await?;
+    }
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    fs::write(sync_dir.join("locked_phase_done.txt"), "locked_input_sent")?;
+    println!("[LOCK-ON-CONNECT 2] Waiting for local VM unlock trigger...");
+    wait_for_sync_file(&sync_dir, "local_unlock_done.txt", Duration::from_secs(30)).await?;
+
+    // Expect live video frame to resume automatically after local unlock.
+    let live = loop {
+        match timeout(Duration::from_secs(12), read_frame::<_, HostDesktopMsg>(&mut recv))
+            .await
+            .context("waiting for live frame after local unlock")??
+        {
+            HostDesktopMsg::Frame(f)
+                if matches!(f.pixels, FramePixels::Jpeg(_) | FramePixels::H264 { .. }) =>
+            {
+                break f;
+            }
+            HostDesktopMsg::Frame(f) if matches!(f.pixels, FramePixels::Rgba(_)) => {
+                anyhow::bail!("unexpected mock RGBA frame on real Windows host");
+            }
+            _ => {}
+        }
+    };
+    println!(
+        "[LOCK-ON-CONNECT 3] Live frame #{} resumed after local unlock ({}x{})",
+        live.frame_id, live.width, live.height
+    );
+
+    // Move mouse inside Notepad (400, 320 on 1024x768 -> norm x=25625, y=27342), click to focus, and type MIRYNOK!
+    write_frame(
+        &mut send,
+        &ClientDesktopMsg::Input(InputEvent::MouseMove {
+            x: 25625,
+            y: 27342,
+            normalized: true,
+        }),
+    )
+    .await?;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    write_frame(
+        &mut send,
+        &ClientDesktopMsg::Input(InputEvent::MouseButton {
+            button: MouseButton::Left,
+            pressed: true,
+        }),
+    )
+    .await?;
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    write_frame(
+        &mut send,
+        &ClientDesktopMsg::Input(InputEvent::MouseButton {
+            button: MouseButton::Left,
+            pressed: false,
+        }),
+    )
+    .await?;
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    for code in ["KeyM", "KeyI", "KeyR", "KeyY", "KeyN", "KeyO", "KeyK"] {
+        write_frame(
+            &mut send,
+            &ClientDesktopMsg::Input(InputEvent::Key {
+                code: code.into(),
+                pressed: true,
+                ctrl: false,
+                alt: false,
+                shift: true,
+                meta: false,
+            }),
+        )
+        .await?;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        write_frame(
+            &mut send,
+            &ClientDesktopMsg::Input(InputEvent::Key {
+                code: code.into(),
+                pressed: false,
+                ctrl: false,
+                alt: false,
+                shift: false,
+                meta: false,
+            }),
+        )
+        .await?;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    fs::write(sync_dir.join("unlocked_input_done.txt"), "ok")?;
+    write_frame(&mut send, &ClientDesktopMsg::Stop).await?;
+    conn.close();
+    println!("=== VM LOCK-ON-CONNECT & REMOTE INPUT E2E PASSED ===");
+    Ok(())
+}

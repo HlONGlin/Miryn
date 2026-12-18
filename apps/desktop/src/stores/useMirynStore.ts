@@ -18,7 +18,7 @@ interface Store {
   filter: 'all' | 'online' | 'offline'; viewMode: 'list' | 'card';
   devices: Device[]; localDeviceCode: string; meshStatus: MeshStatus; nodeInfo: NodeInfo | null;
   serverUrl: string | null; serverConfigured: boolean; accessKey: string; apiToken: string;
-  hostEnabled: boolean; hostRunning: boolean; hostQuicPort: number | null; hostPending: boolean;
+  hostEnabled: boolean; lockOnConnect: boolean; hostRunning: boolean; hostQuicPort: number | null; hostPending: boolean;
   hostCertificateSha256: string | null;
   tempPassword: string; hasFixedPassword: boolean; easytierReady: boolean; shareCode: string;
   publicRoom: PublicRoomState | null; lanPeerCount: number; defaultPublicRoomPeer: string;
@@ -43,6 +43,7 @@ interface Store {
   removeSavedDevice: (id: string) => Promise<void>;
   setSavedDeviceMac: (id: string, macAddress?: string, wolBroadcast?: string) => Promise<void>;
   toggleHost: () => Promise<void>;
+  toggleLockOnConnect: () => Promise<void>;
   refreshTempPassword: () => Promise<void>;
   startPublicRoom: (bootstrapPeer?: string, mode?: RoomMode, overridePool?: string[]) => Promise<PublicRoomState>;
   saveEasyTierPool: (peers: string[], poolUrl?: string) => Promise<void>;
@@ -78,7 +79,7 @@ function connectionState(boot: Bootstrap) {
   return {
     devices: boot.devices, meshStatus: boot.meshStatus, nodeInfo: boot.nodeInfo, eco: boot.ecoSwitches,
     serverUrl: boot.serverUrl, serverConfigured: boot.serverConfigured, accessKey: boot.accessKey ?? '',
-    apiToken: boot.apiToken ?? '', hostEnabled: boot.hostEnabled, hostRunning: boot.hostRunning, hostQuicPort: boot.hostQuicPort,
+    apiToken: boot.apiToken ?? '', hostEnabled: boot.hostEnabled, lockOnConnect: boot.lockOnConnect ?? !isAndroid, hostRunning: boot.hostRunning, hostQuicPort: boot.hostQuicPort,
     hostCertificateSha256: boot.hostCertificateSha256,
     tempPassword: boot.tempPassword ?? '', hasFixedPassword: boot.hasFixedPassword, easytierReady: boot.easytierReady,
     shareCode: boot.shareCode,
@@ -94,7 +95,7 @@ export const useMirynStore = create<Store>((set, get) => ({
   localDeviceCode: isNative ? '—' : 'MRN-842-910',
   meshStatus: isNative ? { ...previewMesh, easytierAvailable: false, easytierBinaryFound: false, peerCount: 0, externalPeerCount: 0, rttMs: null, natType: 'Userspace' } : previewMesh,
   nodeInfo: null, serverUrl: null, serverConfigured: false, accessKey: '', apiToken: '',
-  hostEnabled: true, hostRunning: false, hostQuicPort: null, hostCertificateSha256: null, hostPending: false,
+  hostEnabled: true, lockOnConnect: !isAndroid, hostRunning: false, hostQuicPort: null, hostCertificateSha256: null, hostPending: false,
   tempPassword: '', hasFixedPassword: false, easytierReady: false, shareCode: '',
   publicRoom: null, lanPeerCount: 0, defaultPublicRoomPeer: defaultEasyTierPeer,
   easytierNodePool: [], easytierPoolUrl: null, nodeTab: "connection",
@@ -172,6 +173,17 @@ export const useMirynStore = create<Store>((set, get) => ({
       set(connectionState(await bridge.setHostEnabled(!hostEnabled)));
     } catch (error) { get().notify(errorText(error)); }
     finally { set({ hostPending: false }); }
+  },
+  async toggleLockOnConnect() {
+    const before = get().lockOnConnect;
+    set({ lockOnConnect: !before });
+    try {
+      set(connectionState(await bridge.setLockOnConnect(!before)));
+      get().notify(!before ? '已开启：远程连接后自动锁屏（需本地解锁后才可操作）' : '已关闭：远程连接后自动锁屏');
+    } catch (error) {
+      set({ lockOnConnect: before });
+      get().notify(errorText(error));
+    }
   },
   async setFixedPassword(password) {
     set(connectionState(await bridge.setFixedPassword(password)));

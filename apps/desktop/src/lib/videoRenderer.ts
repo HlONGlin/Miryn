@@ -27,6 +27,7 @@ export interface VideoRendererCallbacks {
   onFallback?: () => void;
   onNeedKeyframe?: () => void;
   onError?: (message: string) => void;
+  onBlackoutChange?: (blackout: boolean) => void;
 }
 
 export class CanvasVideoRenderer {
@@ -46,6 +47,14 @@ export class CanvasVideoRenderer {
   private pendingJpeg: ArrayBuffer | null = null;
   private generation = 0;
   private disposed = false;
+  private inBlackout = false;
+
+  private setBlackout(next: boolean) {
+    if (this.inBlackout !== next) {
+      this.inBlackout = next;
+      this.cb.onBlackoutChange?.(next);
+    }
+  }
 
   constructor(canvas: HTMLCanvasElement, ctx: CanvasRenderingContext2D, cb: VideoRendererCallbacks = {}) {
     this.canvas = canvas;
@@ -120,6 +129,7 @@ export class CanvasVideoRenderer {
               this.sizeCanvas(w, h);
               this.ctx.drawImage(frame, 0, 0, w, h);
               this.failures = 0;
+              this.setBlackout(false);
               const decodeMs = Math.max(0, t0 - frame.timestamp / 1000);
               this.cb.onDecoded?.(decodeMs, w, h, performance.now() - t0);
             }
@@ -175,6 +185,7 @@ export class CanvasVideoRenderer {
         const t0 = performance.now();
         this.sizeCanvas(width, height);
         this.ctx.putImageData(new ImageData(new Uint8ClampedArray(buffer, 9), width, height), 0, 0);
+        this.setBlackout(false);
         this.cb.onDecoded?.(0, width, height, performance.now() - t0);
       }
       return;
@@ -235,6 +246,7 @@ export class CanvasVideoRenderer {
     this.sizeCanvas(width, height);
     this.ctx.fillStyle = '#000';
     this.ctx.fillRect(0, 0, width, height);
+    if (!this.disposed) this.setBlackout(true);
   }
 
   private async drainJpeg() {
@@ -255,6 +267,7 @@ export class CanvasVideoRenderer {
             const drawStart = performance.now();
             this.sizeCanvas(width, height);
             this.ctx.drawImage(bitmap, 0, 0, width, height);
+            this.setBlackout(false);
             this.cb.onDecoded?.(drawStart - t0, width, height, performance.now() - drawStart);
           }
         } finally {

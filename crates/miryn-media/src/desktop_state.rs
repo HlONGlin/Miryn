@@ -18,6 +18,23 @@ pub fn is_desktop_locked() -> bool {
     }
 }
 
+/// Requests an OS-level interactive workstation lock on supported platforms.
+///
+/// On Windows, calls Win32 `LockWorkStation()`. When the workstation is already
+/// locked, returns `Ok(())` without issuing a redundant lock call. On platforms
+/// without native OS lock integration (or when Windows policy blocks locking),
+/// returns `Err(...)` so callers can engage an in-app local unlock fallback.
+pub fn lock_workstation() -> anyhow::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::lock_workstation()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        anyhow::bail!("当前平台不支持系统级自动锁屏，已切换为应用内本地解锁保护")
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod windows_impl {
     use std::ffi::c_void;
@@ -39,6 +56,24 @@ mod windows_impl {
             unsafe {
                 let _ = CloseDesktop(self.0);
             }
+        }
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn LockWorkStation() -> i32;
+    }
+
+    pub(super) fn lock_workstation() -> anyhow::Result<()> {
+        if is_desktop_locked() {
+            return Ok(());
+        }
+        let ok = unsafe { LockWorkStation() };
+        if ok != 0 {
+            Ok(())
+        } else {
+            let err = std::io::Error::last_os_error();
+            anyhow::bail!("调用 Windows 系统锁屏失败: {err}")
         }
     }
 
