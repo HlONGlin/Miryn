@@ -107,13 +107,21 @@ export default function App() {
     if (!isNative) return;
     let active = true;
     let dispose: (() => void) | undefined;
+    const inputErrors = bridge.desktopInputError(({ sessionId, value }) => {
+      const store = useMirynStore.getState();
+      if (active && store.activeSession?.sessionId === sessionId) store.notify(value);
+    }).catch(error => { if (active) useMirynStore.getState().notify(errorText(error)); });
     void bridge.desktopEnded(({ sessionId, value }) => {
       if (active) useMirynStore.getState().desktopEnded(sessionId, `桌面连接已结束 · ${value}`);
     }).then((stop) => {
       if (active) dispose = stop;
       else stop();
     }).catch((error) => { if (active) useMirynStore.getState().notify(errorText(error)); });
-    return () => { active = false; dispose?.(); };
+    return () => {
+      active = false;
+      dispose?.();
+      void inputErrors.then(stop => stop?.());
+    };
   }, []);
 
   return <>

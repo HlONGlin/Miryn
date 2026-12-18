@@ -220,7 +220,7 @@ impl RemoteLockGate {
     }
 
     fn needs_poll(&self) -> bool {
-        matches!(self, Self::EngagingSystemLock { .. } | Self::LockedBySystem)
+        !matches!(self, Self::Unlocked)
     }
 
     fn observe_os_lock(&mut self, os_locked: bool, now: Instant) -> bool {
@@ -295,6 +295,7 @@ pub struct RemoteInputDiagnosticsSnapshot {
     pub blocked_os_lock: u64,
     pub blocked_session_lock: u64,
     pub injected_ok: u64,
+    pub send_input_fallback_moves: u64,
     pub skipped_locked: u64,
     pub injected_err: u64,
     pub last_error: Option<String>,
@@ -312,6 +313,7 @@ pub struct RemoteInputDiagnostics {
     blocked_os_lock: AtomicU64,
     blocked_session_lock: AtomicU64,
     injected_ok: AtomicU64,
+    send_input_fallback_moves: AtomicU64,
     skipped_locked: AtomicU64,
     injected_err: AtomicU64,
     last_error: StdMutex<Option<String>>,
@@ -364,6 +366,12 @@ impl RemoteInputDiagnostics {
         self.injected_ok.fetch_add(1, Ordering::Relaxed);
     }
 
+    fn record_cursor_fallback(&self) {
+        self.injected_ok.fetch_add(1, Ordering::Relaxed);
+        self.send_input_fallback_moves
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     fn record_skipped_locked(&self) {
         self.skipped_locked.fetch_add(1, Ordering::Relaxed);
     }
@@ -384,6 +392,7 @@ impl RemoteInputDiagnostics {
             blocked_os_lock: self.blocked_os_lock.load(Ordering::Relaxed),
             blocked_session_lock: self.blocked_session_lock.load(Ordering::Relaxed),
             injected_ok: self.injected_ok.load(Ordering::Relaxed),
+            send_input_fallback_moves: self.send_input_fallback_moves.load(Ordering::Relaxed),
             skipped_locked: self.skipped_locked.load(Ordering::Relaxed),
             injected_err: self.injected_err.load(Ordering::Relaxed),
             last_error: self
@@ -405,6 +414,7 @@ impl RemoteInputDiagnostics {
         self.blocked_os_lock.store(0, Ordering::Relaxed);
         self.blocked_session_lock.store(0, Ordering::Relaxed);
         self.injected_ok.store(0, Ordering::Relaxed);
+        self.send_input_fallback_moves.store(0, Ordering::Relaxed);
         self.skipped_locked.store(0, Ordering::Relaxed);
         self.injected_err.store(0, Ordering::Relaxed);
         *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -2022,6 +2032,10 @@ async fn apply_desktop_input(
             diag.record_injected_ok();
             track_input(pressed, event);
         }
+        Ok(InjectOutcome::InjectedCursorFallback) => {
+            diag.record_cursor_fallback();
+            track_input(pressed, event);
+        }
         Ok(InjectOutcome::SkippedLocked) => {
             diag.record_skipped_locked();
         }
@@ -2201,6 +2215,7 @@ mod tests {
         )
         .await;
 
+        diag.record_cursor_fallback();
         let snap = diag.snapshot();
         assert_eq!(snap.received_moves, 1);
         assert_eq!(snap.received_buttons, 1);
@@ -2209,13 +2224,15 @@ mod tests {
         assert_eq!(snap.blocked_session_lock, 1);
         assert_eq!(snap.blocked_os_lock, 1);
         assert_eq!(snap.blocked_privacy, 1);
-        assert_eq!(snap.injected_ok, 1);
+        assert_eq!(snap.injected_ok, 2);
+        assert_eq!(snap.send_input_fallback_moves, 1);
 
         diag.reset();
         let cleared = diag.snapshot();
         assert_eq!(cleared.received_moves, 0);
         assert_eq!(cleared.blocked_session_lock, 0);
         assert_eq!(cleared.injected_ok, 0);
+        assert_eq!(cleared.send_input_fallback_moves, 0);
     }
 
     #[test]
@@ -2263,9 +2280,11 @@ mod tests {
             anyhow::bail!("policy disabled LockWorkStation")
         });
         assert!(gate.is_blocked());
+        assert!(gate.needs_poll());
         assert_eq!(gate.status().mode, RemoteSessionLockMode::LocalFallback);
         assert!(gate.unlock_local());
         assert!(!gate.is_blocked());
+        assert!(!gate.needs_poll());
 
         // OS lock returns Ok(()) but never locks within 3s -> LocalFallback.
         let mut delayed = RemoteLockGate::on_session_start(true, false, t0, || Ok(()));

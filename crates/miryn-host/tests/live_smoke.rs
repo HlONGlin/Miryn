@@ -1263,3 +1263,99 @@ async fn vm_lock_on_connect_and_input_e2e() -> Result<()> {
     println!("=== VM LOCK-ON-CONNECT & REMOTE INPUT E2E PASSED ===");
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "Live QUIC relay loopback probe against an external miryn-server"]
+async fn live_quic_relay_input_loopback() -> Result<()> {
+    use miryn_host::{
+        config::{CaptureConfig, HostConfig},
+        session::Host,
+    };
+    use miryn_proto::MouseButton;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    let server = env::var("MIRYN_LIVE_SERVER").unwrap_or_else(|_| "http://8.133.212.142:8787".into());
+    let api_token = env::var("MIRYN_API_TOKEN").ok();
+    let host_id = "999888776";
+    let client_id = "999888775";
+    let access_key = "miryn-relay-probe-2026";
+    let dir = env::temp_dir().join("miryn-relay-probe");
+    let _ = fs::create_dir_all(&dir);
+
+    let cfg = HostConfig {
+        server_url: server.clone(),
+        api_token: api_token.clone(),
+        bind: (IpAddr::V4(Ipv4Addr::LOCALHOST), 0).into(),
+        device_id: host_id.into(),
+        name: "Miryn-Relay-Probe".into(),
+        lan_ips: vec!["127.0.0.1".into()],
+        access_key: access_key.into(),
+        capture: CaptureConfig {
+            mock: true,
+            width: 640,
+            height: 360,
+            fps: 30,
+            lock_on_connect: false,
+            ..CaptureConfig::default()
+        },
+        recv_dir: dir,
+    };
+
+    let host = Host::bind(cfg)?;
+    let host_clone = host.clone();
+    let server_task = tokio::spawn(async move {
+        let _ = host_clone.run().await;
+    });
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    let http = reqwest::Client::new();
+    let conn = connect_with_bridge(BridgeConnectParams {
+        http: &http,
+        server_url: &server,
+        client_id,
+        target_code: host_id,
+        api_token: api_token.as_deref(),
+        mode: BridgeMode::ServerRelay,
+        auth: ClientAuthCredential::Password(access_key.into()),
+        target_addrs: vec![],
+    })
+    .await?;
+    println!("Relay connected via {:?} (rtt={:?})", conn.route, conn.connection.rtt());
+    assert_eq!(conn.route, Route::Relay);
+
+    let (mut send, mut recv) = conn.open_stream(STREAM_TAG_DESKTOP, 10).await?;
+    write_frame(&mut send, &ClientDesktopMsg::Start { sharp_444: true, vdd: false }).await?;
+    let first = loop {
+        match timeout(Duration::from_secs(8), read_frame::<_, HostDesktopMsg>(&mut recv)).await?? {
+            HostDesktopMsg::Frame(f) => break f,
+            HostDesktopMsg::Displays(d) => println!("Displays: {}", d.len()),
+            HostDesktopMsg::Error(e) => anyhow::bail!("host error: {e}"),
+            _ => {}
+        }
+    };
+    println!("First relay frame #{}: {}x{}", first.frame_id, first.width, first.height);
+
+    // Send codec preference + 3 moves + click down/up + key down/up
+    write_frame(&mut send, &ClientDesktopMsg::SetCodecPreference { prefer_h264: true, target_fps: 60 }).await?;
+    for i in 0..3 {
+        write_frame(&mut send, &ClientDesktopMsg::Input(InputEvent::MouseMove { x: 10000 + i * 5000, y: 20000, normalized: true })).await?;
+    }
+    write_frame(&mut send, &ClientDesktopMsg::Input(InputEvent::MouseButton { button: MouseButton::Left, pressed: true })).await?;
+    write_frame(&mut send, &ClientDesktopMsg::Input(InputEvent::MouseButton { button: MouseButton::Left, pressed: false })).await?;
+    write_frame(&mut send, &ClientDesktopMsg::Input(InputEvent::Key { code: "KeyA".into(), pressed: true, ctrl: false, alt: false, shift: false, meta: false })).await?;
+    write_frame(&mut send, &ClientDesktopMsg::Input(InputEvent::Key { code: "KeyA".into(), pressed: false, ctrl: false, alt: false, shift: false, meta: false })).await?;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let diag = host.input_diagnostics();
+    println!("Relay Host Input Diagnostics: {diag:?}");
+    assert_eq!(diag.received_moves, 3, "expected 3 moves over live QUIC relay");
+    assert_eq!(diag.received_buttons, 2, "expected 2 buttons over live QUIC relay");
+    assert_eq!(diag.received_keys, 2, "expected 2 keys over live QUIC relay");
+    assert_eq!(diag.injected_ok, 7, "expected 7 injected events");
+
+    write_frame(&mut send, &ClientDesktopMsg::Stop).await?;
+    conn.close();
+    server_task.abort();
+    println!("=== LIVE QUIC RELAY INPUT LOOPBACK PASSED ===");
+    Ok(())
+}

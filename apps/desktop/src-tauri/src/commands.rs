@@ -137,7 +137,7 @@ async fn monitor_lock(app: &AppHandle, state: &AppState) -> Result<()> {
             state.system_locked.store(false, Ordering::Release);
             if !status.locked {
                 if let Some(ActiveDesktop::Remote(remote)) = desktop.as_mut() {
-                    remote.resume_after_unlock().await;
+                    remote.resume_after_unlock(app).await;
                 }
             }
             let _ = app.emit("app-lock-changed", status);
@@ -161,7 +161,7 @@ pub async fn unlock_app(app: AppHandle, state: State<'_, AppState>, pin: String)
         }
         let _ = app.emit("app-lock-changed", state.client_lock.status().await);
         if let Some(ActiveDesktop::Remote(remote)) = desktop.as_mut() {
-            remote.resume_after_unlock().await;
+            remote.resume_after_unlock(&app).await;
         }
     }
     Ok(unlocked)
@@ -1194,6 +1194,21 @@ pub async fn request_desktop_keyframe(state: State<'_, AppState>, device_id: Str
         .send(ClientDesktopMsg::RequestKeyframe)
         .await
         .map_err(display_error)
+}
+
+#[tauri::command]
+pub async fn get_desktop_input_diagnostics(
+    state: State<'_, AppState>,
+    device_id: String,
+    session_id: String,
+) -> Ipc<crate::remote::DesktopInputDiagnostics> {
+    let active = state.desktop.lock().await;
+    require_unlocked(&state).await?;
+    let remote = remote_desktop_session(active.as_ref(), &device_id)?;
+    if remote.session_id != session_id {
+        return Err("桌面会话已变更".into());
+    }
+    Ok(remote.input_diagnostics())
 }
 
 #[tauri::command]

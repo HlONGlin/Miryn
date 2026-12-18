@@ -284,7 +284,18 @@ function subscribe<T>(name: string, callback: (event: T) => void): Promise<() =>
   return Promise.resolve(() => previewTerminal.removeEventListener(name, listener));
 }
 
+export interface DesktopInputDiagnostics {
+  sentMoves: number;
+  sentButtons: number;
+  sentKeys: number;
+  sentWheels: number;
+  sendErrors: number;
+  lastSendError: string | null;
+  viewOnly: boolean;
+}
+
 export interface HostInputDiagnostics {
+  sendInputFallbackMoves: number;
   receivedMoves: number;
   receivedButtons: number;
   receivedKeys: number;
@@ -301,6 +312,9 @@ export interface HostInputDiagnostics {
 }
 
 export const bridge = {
+  desktopInputDiagnostics: (deviceId: string, sessionId: string) =>
+    invoke<DesktopInputDiagnostics>('get_desktop_input_diagnostics', { deviceId, sessionId }),
+  desktopInputError: (callback: (event: DesktopEvent<string>) => void) => subscribe('desktop-input-error', callback),
   hostInputDiagnostics: () => invoke<HostInputDiagnostics>('get_host_input_diagnostics'),
   resetHostInputDiagnostics: () => invoke<HostInputDiagnostics>('reset_host_input_diagnostics'),
   restartAsAdministrator: () => invoke<void>('restart_as_administrator'),

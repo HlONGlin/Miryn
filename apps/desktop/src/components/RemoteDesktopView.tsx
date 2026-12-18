@@ -1,6 +1,6 @@
 import { ChevronDown, ChevronUp, Lock } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { bridge, errorText, isAndroid, isNative, type Device, type RemoteDisplay, type Telemetry } from '../lib/tauriBridge';
+import { bridge, errorText, isAndroid, isNative, type DesktopInputDiagnostics, type Device, type RemoteDisplay, type Telemetry } from '../lib/tauriBridge';
 import { useMobileDesktopInput, type TouchMode } from '../lib/useMobileDesktopInput';
 import { CompactDesktopControls, MobileDesktopControls } from './MobileDesktopControls';
 import { useRemoteInput } from '../lib/useRemoteInput';
@@ -31,8 +31,8 @@ export function RemoteDesktopView({ device, telemetry: initialTelemetry, viewOnl
   const [foreground, setForeground] = useState(!document.hidden);
   const [touchMode, setTouchMode] = useState<TouchMode>('trackpad');
   const [localReadOnly, setLocalReadOnly] = useState(false);
-  const [remoteLockedScreen, setRemoteLockedScreen] = useState(initialTelemetry.codec === '—');
-  const prevRemoteLocked = useRef(remoteLockedScreen);
+  const [remoteBlackout, setRemoteBlackout] = useState(initialTelemetry.codec === '—');
+  const prevBlackout = useRef(remoteBlackout);
   const inputBlocked = viewOnly || localReadOnly || opts.privacy;
   const [zoom, setZoom] = useState<Zoom>('fit');
   const [clipboard, setClipboard] = useState(false);
@@ -71,14 +71,14 @@ export function RemoteDesktopView({ device, telemetry: initialTelemetry, viewOnl
   const canvas = useRef<HTMLCanvasElement>(null);
 
   useEffect(() => {
-    if (prevRemoteLocked.current && !remoteLockedScreen && !opts.privacy && remote) {
-      notify('被控端已解锁，画面已恢复');
+    if (prevBlackout.current && !remoteBlackout && !opts.privacy && remote) {
+      notify('远端画面已恢复');
     }
-    prevRemoteLocked.current = remoteLockedScreen;
-    if (remote && !inputBlocked && !remoteLockedScreen && !isAndroid) {
+    prevBlackout.current = remoteBlackout;
+    if (remote && !inputBlocked && !remoteBlackout && !isAndroid) {
       canvas.current?.focus({ preventScroll: true });
     }
-  }, [remote, inputBlocked, remoteLockedScreen, opts.privacy, notify]);
+  }, [remote, inputBlocked, remoteBlackout, opts.privacy, notify]);
   const telemetry = frameStats?.telemetry ?? initialTelemetry;
   const decodeMs = frameStats?.decodeMs ?? 0;
   const drawMs = frameStats?.drawMs ?? 0;
@@ -147,7 +147,7 @@ export function RemoteDesktopView({ device, telemetry: initialTelemetry, viewOnl
         lastError = message;
       },
       onBlackoutChange: (blackout) => {
-        if (active) setRemoteLockedScreen(blackout);
+        if (active) setRemoteBlackout(blackout);
       },
     });
 
@@ -481,12 +481,12 @@ export function RemoteDesktopView({ device, telemetry: initialTelemetry, viewOnl
             )}
               {touch.cursor && touchMode === 'trackpad' && !inputBlocked && <span className="remote-touch-cursor" aria-hidden
                 style={{ left: touch.cursor.x, top: touch.cursor.y }} />}
-              {remote && remoteLockedScreen && !opts.privacy && (
+              {remote && remoteBlackout && !opts.privacy && (
                 <div className="rd-remote-lock-banner" role="status" aria-live="polite">
                   <Lock size={18} />
                   <div>
-                    <div className="rd-remote-lock-title">被控电脑已锁屏，远程输入已暂停</div>
-                    <div className="rd-remote-lock-desc">请在被控端本地解锁屏幕（或在应用内确认解锁）后，画面与键鼠控制将自动恢复</div>
+                    <div className="rd-remote-lock-title">被控端正在发送黑帧</div>
+                    <div className="rd-remote-lock-desc">请在被控端检查系统锁屏、会话锁定和屏幕采集状态。</div>
                   </div>
                 </div>
               )}
@@ -497,7 +497,7 @@ export function RemoteDesktopView({ device, telemetry: initialTelemetry, viewOnl
               <span id="rd-taskbar-spec">{isNative ? `${telemetry.width} × ${telemetry.height} · ${telemetry.codec}` : device.spec}</span>
             </div>
 
-            <div className={opts.hud ? "rd-hud show mono" : "rd-hud mono"} id="rd-hud" style={{ pointerEvents: 'auto' }}>
+            <div className={opts.hud ? "rd-hud show mono" : "rd-hud mono"} id="rd-hud" style={{ pointerEvents: 'auto', maxHeight: '75%', overflowY: 'auto' }}>
               <div className="hud-line" style={{ marginBottom: '4px', paddingBottom: '4px', borderBottom: '1px solid rgba(255,255,255,0.08)', alignItems: 'center' }}>
                 <span className="hud-k" style={{ fontWeight: 600 }}>性能 HUD</span>
                 <button
@@ -517,6 +517,7 @@ export function RemoteDesktopView({ device, telemetry: initialTelemetry, viewOnl
               <div className="hud-line"><span className="hud-k">网络</span><span style={{"color":"#10B981"}} id="hud-net">{ms(telemetry.latency.network_ms)}</span></div>
               <div className="hud-line"><span className="hud-k">排队与解码</span><span>{ms(remote ? decodeMs : telemetry.latency.decode_ms)}</span></div>
               <div style={{"height":"1px","background":"rgba(255,255,255,0.08)","margin":"2px 0"}}></div>
+              {remote && opts.hud && <InputHud deviceId={device.id} blocked={inputBlocked} />}
               <div className="hud-line"><span className="hud-k">编码器</span><span>{telemetry.codec}</span></div>
               <div className="hud-line"><span className="hud-k">色彩采样</span><span id="hud-chroma">{telemetry.chroma}</span></div>
               <div className="hud-line"><span className="hud-k">虚拟屏</span><span id="hud-vdd">{telemetry.vddActive ? (isNative && telemetry.vddSimulated ? "模拟虚拟屏" : "自适应已同步") : "远端物理屏"}</span></div>
@@ -534,4 +535,39 @@ export function RemoteDesktopView({ device, telemetry: initialTelemetry, viewOnl
         </div>
       </section>
   );
+}
+
+function InputHud({ deviceId, blocked }: { deviceId: string; blocked: boolean }) {
+  const sessionId = useMirynStore(state => state.activeSession?.sessionId);
+  const [stats, setStats] = useState<DesktopInputDiagnostics>();
+  useEffect(() => {
+    if (!sessionId) return;
+    let active = true;
+    let timer: number;
+    async function poll(id: string) {
+      try {
+        if (document.hidden) return;
+        const next = await bridge.desktopInputDiagnostics(deviceId, id);
+        if (active) setStats(next);
+      } catch {
+        if (active) setStats(undefined);
+      } finally {
+        if (active) timer = window.setTimeout(() => void poll(id), 1000);
+      }
+    }
+    void poll(sessionId);
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [deviceId, sessionId]);
+
+  if (!stats) return <div className="hud-k">主控发送统计暂不可用</div>;
+  return <>
+    <div className="hud-line"><span className="hud-k">主控输入</span>
+      <span>{stats.viewOnly ? '只读' : blocked ? '本地禁用' : '允许发送'}</span></div>
+    <div className="hud-line"><span className="hud-k">已写流 · 移动 / 按钮</span>
+      <span>{stats.sentMoves} / {stats.sentButtons}</span></div>
+    <div className="hud-line"><span className="hud-k">已写流 · 键盘 / 滚轮</span>
+      <span>{stats.sentKeys} / {stats.sentWheels}</span></div>
+    <div className="hud-line"><span className="hud-k">发送错误</span><span>{stats.sendErrors}</span></div>
+    {stats.lastSendError && <div role="status" style={{ color: '#fca5a5' }}>{stats.lastSendError}</div>}
+  </>;
 }

@@ -3,10 +3,13 @@ use miryn_proto::InputEvent;
 use std::sync::Mutex;
 
 /// Distinguishes an input event actually submitted to the OS input queue from
-/// one intentionally skipped because the interactive desktop was locked.
+/// one that fell back to `SetCursorPos` (indicating `SendInput` did not move
+/// the cursor — e.g. silently intercepted by an OS/security input filter) or
+/// was intentionally skipped because the interactive desktop was locked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InjectOutcome {
     Injected,
+    InjectedCursorFallback,
     SkippedLocked,
 }
 
@@ -155,8 +158,7 @@ mod windows_input {
                 .serialized
                 .lock()
                 .map_err(|_| anyhow!("SendInput lock poisoned"))?;
-            move_cursor_locked(x, y)?;
-            Ok(InjectOutcome::Injected)
+            move_cursor_locked(x, y)
         }
 
         pub fn inject_checked(&self, event: &InputEvent) -> Result<InjectOutcome> {
@@ -181,8 +183,7 @@ mod windows_input {
                     } else {
                         (x, y)
                     };
-                    move_cursor_locked(px, py)?;
-                    return Ok(InjectOutcome::Injected);
+                    return move_cursor_locked(px, py);
                 }
                 InputEvent::MouseButton { button, pressed } => {
                     let (down, up, data) = match button {
@@ -251,7 +252,7 @@ mod windows_input {
         }
     }
 
-    fn move_cursor_locked(x: i32, y: i32) -> Result<()> {
+    fn move_cursor_locked(x: i32, y: i32) -> Result<InjectOutcome> {
         let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
         let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
         let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
@@ -267,11 +268,11 @@ mod windows_input {
             )];
             let sent = unsafe { SendInput(&input, std::mem::size_of::<INPUT>() as i32) };
             if sent == 1 && cursor_reached(x, y) {
-                return Ok(());
+                return Ok(InjectOutcome::Injected);
             }
         }
         unsafe { SetCursorPos(x, y) }?;
-        Ok(())
+        Ok(InjectOutcome::InjectedCursorFallback)
     }
 
     fn cursor_reached(target_x: i32, target_y: i32) -> bool {

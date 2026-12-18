@@ -7,6 +7,7 @@ import {
   isNative,
   type AppVersionInfo,
   type HostInputDiagnostics,
+  type RemoteSessionLockStatus,
   type AutostartStatus,
   type Chrome,
   type FileTransferDirInfo,
@@ -411,6 +412,7 @@ const emptyHits = { down: 0, up: 0, click: 0 };
 function InputDiagnostics({ windows }: { windows: boolean }) {
   const { hostRunning, hostEnabled, lockState, activeSession, notify } = useMirynStore();
   const [snapshot, setSnapshot] = useState<HostInputDiagnostics>();
+  const [sessionLock, setSessionLock] = useState<RemoteSessionLockStatus>();
   const [hits, setHits] = useState(emptyHits);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -425,13 +427,16 @@ function InputDiagnostics({ windows }: { windows: boolean }) {
     async function refresh() {
       try {
         if (document.hidden) return;
-        const next = await bridge.hostInputDiagnostics();
+        const [next, lock] = await Promise.all([
+          bridge.hostInputDiagnostics(), bridge.getRemoteSessionLockStatus(),
+        ]);
         if (active) {
+          setSessionLock(lock);
           setSnapshot(next);
           setError('');
         }
       } catch (err) {
-        if (active) setError(errorText(err));
+        if (active) { setError(errorText(err)); setSessionLock(undefined); setSnapshot(undefined); }
       } finally {
         if (active) timer = window.setTimeout(refresh, 1000);
       }
@@ -466,6 +471,11 @@ function InputDiagnostics({ windows }: { windows: boolean }) {
       清零后，请让远端单击下方按钮一次。接收和系统调用按事件计数，按下与松开各计一次。靶标只统计此按钮收到的事件，包含本机操作。
     </p>
     {error && <p role="alert" className="bridge-error">{error}</p>}
+    {sessionLock && <div className="setting-desc" role="status">
+      被控会话 · {!sessionLock.activeSession ? '无活动会话' : !sessionLock.locked ? '会话锁已解除'
+        : sessionLock.mode === 'localFallback' ? '等待被控端在应用内确认' : '等待被控端完成系统锁屏与解锁'}
+      {sessionLock.reason && <div>{sessionLock.reason}</div>}
+    </div>}
     {snapshot && <>
       {windows && <div className="setting-title">当前进程 · {snapshot.processElevated ? '管理员权限' : '普通用户权限'}</div>}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(152px,1fr))', gap: 12, marginBlock: 14 }}>
@@ -475,7 +485,7 @@ function InputDiagnostics({ windows }: { windows: boolean }) {
           ['策略拦截', [['只读', snapshot.blockedViewOnly], ['隐私模式', snapshot.blockedPrivacy],
             ['系统锁定', snapshot.blockedOsLock], ['会话锁定', snapshot.blockedSessionLock]]],
           ['系统调用', [['调用成功', snapshot.injectedOk], ['锁定跳过', snapshot.skippedLocked],
-            ['调用失败', snapshot.injectedErr]]],
+            ['调用失败', snapshot.injectedErr], ['光标回退', snapshot.sendInputFallbackMoves]]],
         ] as const).map(([title, rows]) => <div key={title}>
           <div className="setting-title">{title}</div>
           {rows.map(([label, count]) => <div key={label} className="setting-desc flex justify-between">
@@ -493,6 +503,10 @@ function InputDiagnostics({ windows }: { windows: boolean }) {
       <output className="mono" aria-live="polite">按下 {hits.down} · 松开 {hits.up} · 点击 {hits.click}</output>
       <button className="btn btn-secondary" disabled={busy} onClick={() => void clear()}>全部清零</button>
     </div>
+      {windows && snapshot && snapshot.sendInputFallbackMoves > 0 && <p role="status" className="setting-desc" style={{ marginBlock: 10 }}>
+        有 {snapshot.sendInputFallbackMoves} 次 SendInput 后未检测到光标到达目标，已回退到 SetCursorPos。
+        若光标能动但点击或键盘无效，可能与系统策略或本机安全软件（如火绒）的模拟输入防护有关。仅凭回退次数无法确定原因。
+      </p>}
     {windows && snapshot && !snapshot.processElevated && <>
       <p className="setting-desc" style={{ marginBlock: 10 }}>
         Windows 用户界面特权隔离（UIPI）或安全防护可能影响输入。系统调用成功也不代表目标窗口已收到点击。

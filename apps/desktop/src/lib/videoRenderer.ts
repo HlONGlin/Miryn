@@ -47,7 +47,7 @@ export class CanvasVideoRenderer {
   private pendingJpeg: ArrayBuffer | null = null;
   private generation = 0;
   private disposed = false;
-  private inBlackout = false;
+  private inBlackout: boolean | null = null;
 
   private setBlackout(next: boolean) {
     if (this.inBlackout !== next) {

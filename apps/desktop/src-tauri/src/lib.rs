@@ -72,6 +72,7 @@ fn fit_initial_window(window: &WebviewWindow) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    miryn_media::input::enable_dpi_awareness();
     let _ = tracing_subscriber::fmt::try_init();
     let builder = tauri::Builder::default().manage(commands::TransferRegistry::default());
     #[cfg(not(target_os = "android"))]
@@ -249,6 +250,7 @@ pub fn run() {
             commands::close_pip_window,
             commands::update_desktop_options,
             commands::get_desktop_telemetry,
+            commands::get_desktop_input_diagnostics,
             commands::get_desktop_frame,
             commands::subscribe_desktop_frames,
             commands::unsubscribe_desktop_frames,

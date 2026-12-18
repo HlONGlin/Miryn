@@ -356,3 +356,41 @@ test('reset does not duplicate an in-flight touch release', async () => {
   assert.deepEqual(h.buttons(), [true, false]);
   h.stop();
 });
+
+test('a fresh renderer clears stale blackout only when the first H264 frame is drawn', () => {
+  let callbacks;
+  const states = [];
+  globalThis.VideoDecoder = class {
+    constructor(opts) { callbacks = opts; }
+    configure() { this.state = 'configured'; }
+    decode() {}
+    close() { this.state = 'closed'; }
+  };
+  globalThis.EncodedVideoChunk = class {};
+  const renderer = new CanvasVideoRenderer({ width: 2, height: 2 }, { drawImage() {}, fillRect() {} },
+    { onBlackoutChange: state => states.push(state) });
+  renderer.pushFrame(packet(3));
+  assert.deepEqual(states, []);
+  for (let i = 0; i < 2; i++) callbacks.output({ timestamp: 0, close() {} });
+  assert.deepEqual(states, [false]);
+  renderer.dispose();
+  assert.deepEqual(states, [false]);
+});
+
+test('first JPEG clears stale blackout and a late bitmap cannot undo a newer black frame', async () => {
+  let resolve;
+  const states = [];
+  globalThis.createImageBitmap = () => new Promise(done => { resolve = done; });
+  const renderer = new CanvasVideoRenderer({ width: 2, height: 2 }, { drawImage() {}, fillRect() {} },
+    { onBlackoutChange: state => states.push(state) });
+  renderer.pushFrame(packet(1));
+  resolve({ close() {} });
+  await settle();
+  assert.deepEqual(states, [false]);
+  renderer.pushFrame(packet(1));
+  renderer.pushFrame(packet(0));
+  resolve({ close() {} });
+  await settle();
+  assert.deepEqual(states, [false, true]);
+  renderer.dispose();
+});

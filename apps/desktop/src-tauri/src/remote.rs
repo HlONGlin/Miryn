@@ -17,7 +17,7 @@ use miryn_host::{
     },
 };
 use miryn_media::vdd::validate_resolution;
-use miryn_proto::{read_frame, write_frame, LatencyBreakdown};
+use miryn_proto::{read_frame, write_frame, InputEvent, LatencyBreakdown};
 use serde::Serialize;
 use tauri::{
     async_runtime::JoinHandle,
@@ -188,28 +188,94 @@ pub(crate) struct DesktopEvent<T> {
     pub value: T,
 }
 
+/// Session-local counters. A completed stream write does not imply remote delivery.
+#[derive(Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopInputDiagnostics {
+    sent_moves: u64,
+    sent_buttons: u64,
+    sent_keys: u64,
+    sent_wheels: u64,
+    send_errors: u64,
+    last_send_error: Option<String>,
+    view_only: bool,
+}
+
+impl DesktopInputDiagnostics {
+    fn written(&mut self, message: &ClientDesktopMsg) {
+        match message {
+            ClientDesktopMsg::Input(InputEvent::MouseMove { .. }) => self.sent_moves += 1,
+            ClientDesktopMsg::Input(InputEvent::MouseButton { .. }) => self.sent_buttons += 1,
+            ClientDesktopMsg::Input(InputEvent::Key { .. }) => self.sent_keys += 1,
+            ClientDesktopMsg::Input(InputEvent::MouseWheel { .. }) => self.sent_wheels += 1,
+            ClientDesktopMsg::SetViewOnly(value) => self.view_only = *value,
+            _ => {}
+        }
+    }
+
+    fn failed(&mut self, reason: &str) {
+        self.send_errors += 1;
+        self.last_send_error = Some(reason.to_owned());
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct InputSender {
     commands: mpsc::Sender<ClientDesktopMsg>,
     view_only: bool,
+    diagnostics: Arc<Mutex<DesktopInputDiagnostics>>,
 }
 
 impl InputSender {
-    pub(crate) async fn send_input(&self, event: miryn_proto::InputEvent) -> Result<()> {
+    async fn reserve(&self) -> Result<mpsc::Permit<'_, ClientDesktopMsg>> {
+        let reason = match timeout(Duration::from_secs(2), self.commands.reserve()).await {
+            Ok(Ok(permit)) => return Ok(permit),
+            Ok(Err(_)) => "远端桌面连接已结束",
+            Err(_) => "远端桌面控制通道繁忙",
+        };
+        self.diagnostics.lock().unwrap().failed(reason);
+        bail!("{reason}")
+    }
+
+    pub(crate) async fn send_input(&self, event: InputEvent) -> Result<()> {
         if self.view_only {
             return Ok(());
         }
-        timeout(
-            Duration::from_secs(2),
-            self.commands.send(ClientDesktopMsg::Input(event)),
-        )
-        .await
-        .context("远端桌面控制通道繁忙")?
-        .map_err(|_| anyhow::anyhow!("远端桌面连接已结束"))
+        self.reserve().await?.send(ClientDesktopMsg::Input(event));
+        Ok(())
+    }
+
+    async fn set_paused(&self, paused: bool) -> Result<()> {
+        self.update_pause(paused, miryn_media::desktop_state::is_desktop_locked)
+            .await
+    }
+
+    async fn update_pause(&self, paused: bool, locked: fn() -> bool) -> Result<()> {
+        if self.view_only {
+            return Ok(());
+        }
+        let permit = match self.reserve().await {
+            Ok(permit) => permit,
+            Err(error) if !paused => {
+                tracing::warn!(%error, "retrying input resume after unlock");
+                time::sleep(Duration::from_millis(100)).await;
+                if locked() {
+                    bail!("系统桌面已重新锁定");
+                }
+                self.reserve().await?
+            }
+            Err(error) => return Err(error),
+        };
+        // The desktop can lock again while the channel is congested.
+        ensure!(paused || !locked(), "系统桌面已重新锁定");
+        permit.send(ClientDesktopMsg::SetViewOnly(paused));
+        Ok(())
     }
 }
 
 pub struct RemoteDesktop {
+    pub session_id: String,
+    input_stats: Arc<Mutex<DesktopInputDiagnostics>>,
     pub device_id: String,
     pub connection: RemoteConnection,
     commands: mpsc::Sender<ClientDesktopMsg>,
@@ -276,6 +342,11 @@ impl RemoteDesktop {
         let wireless_ready = Arc::new(Mutex::new(None::<oneshot::Sender<DisplayInfo>>));
         let ready_reply = Arc::clone(&wireless_ready);
         let target = device_id.clone();
+        let session = session_id.clone();
+        let input_stats = Arc::new(Mutex::new(DesktopInputDiagnostics {
+            view_only, ..Default::default()
+        }));
+        let written = input_stats.clone();
         let (alive, lifetime) = watch::channel(());
         let task = tauri::async_runtime::spawn(async move {
             let _alive = alive;
@@ -297,7 +368,17 @@ impl RemoteDesktop {
                             }
                         };
                         let stopping = matches!(next, ClientDesktopMsg::Stop);
-                        write_frame(&mut send, &next).await?;
+                        let result = write_frame(&mut send, &next).await;
+                        if matches!(next, ClientDesktopMsg::Input(_) | ClientDesktopMsg::SetViewOnly(_)) {
+                            let mut stats = written.lock().unwrap();
+                            if result.is_ok() {
+                                stats.written(&next);
+                            } else {
+                                stats.failed("桌面输入写流失败");
+                                tracing::warn!("desktop input stream write failed");
+                            }
+                        }
+                        result?;
                         if stopping { break; }
                     }
                     send.finish()?;
@@ -364,6 +445,8 @@ impl RemoteDesktop {
         let audio_enabled = Arc::new(AtomicBool::new(true));
         let audio_task = spawn_audio(connection.clone(), lifetime.clone(), audio_enabled.clone());
         Ok(Self {
+            session_id: session,
+            input_stats,
             device_id,
             connection,
             commands,
@@ -526,11 +609,8 @@ impl RemoteDesktop {
             .map_err(|_| anyhow::anyhow!("远端桌面连接已结束"))
     }
 
-    async fn pause_input_for_lock(&self, locked: bool) {
-        if !self.view_only {
-            // The host releases keys and buttons already held when entering view-only mode.
-            let _ = self.send(ClientDesktopMsg::SetViewOnly(locked)).await;
-        }
+    pub(crate) fn input_diagnostics(&self) -> DesktopInputDiagnostics {
+        self.input_stats.lock().unwrap().clone()
     }
 
     pub(crate) async fn pause_for_lock(&mut self) {
@@ -542,11 +622,22 @@ impl RemoteDesktop {
         if let Some(task) = self.mic_task.get_mut().take() {
             task.stop().await;
         }
-        self.pause_input_for_lock(true).await;
+        if let Err(error) = self.input_sender().set_paused(true).await {
+            tracing::warn!(%error, "could not pause remote input");
+        }
     }
 
-    pub(crate) async fn resume_after_unlock(&mut self) {
-        self.pause_input_for_lock(false).await;
+    pub(crate) async fn resume_after_unlock(&mut self, app: &AppHandle) {
+        if let Err(error) = self.input_sender().set_paused(false).await {
+            tracing::warn!(%error, "could not restore remote input after unlock");
+            desktop_event(
+                app,
+                &self.session_id,
+                &self.device_id,
+                "desktop-input-error",
+                format!("远控输入恢复失败，请重新连接（{error}）"),
+            );
+        }
         if std::mem::take(&mut self.resume_audio) {
             self.set_audio_enabled(true);
         }
@@ -556,6 +647,7 @@ impl RemoteDesktop {
         InputSender {
             commands: self.commands.clone(),
             view_only: self.view_only,
+            diagnostics: self.input_stats.clone(),
         }
     }
 
@@ -741,6 +833,77 @@ pub(crate) fn desktop_event<T: Clone + Serialize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn input_counts_writes_not_enqueues_and_retains_no_content() {
+        let (commands, mut rx) = mpsc::channel(1);
+        let sender = InputSender {
+            commands,
+            view_only: false,
+            diagnostics: Default::default(),
+        };
+        sender
+            .send_input(InputEvent::MouseMove {
+                x: 1234,
+                y: 5678,
+                normalized: true,
+            })
+            .await
+            .unwrap();
+        let msg = rx.recv().await.unwrap();
+        let mut stats = sender.diagnostics.lock().unwrap();
+        assert_eq!(stats.sent_moves, 0);
+        stats.written(&msg);
+        stats.written(&ClientDesktopMsg::SetViewOnly(true));
+        stats.written(&ClientDesktopMsg::Input(InputEvent::MouseButton {
+            button: miryn_proto::MouseButton::Left,
+            pressed: true,
+        }));
+        stats.written(&ClientDesktopMsg::Input(InputEvent::MouseWheel {
+            dx: 0,
+            dy: 1,
+        }));
+        stats.written(&ClientDesktopMsg::Input(InputEvent::Key {
+            code: "KeyA".into(),
+            pressed: true,
+            ctrl: false,
+            alt: false,
+            shift: false,
+            meta: false,
+        }));
+        assert_eq!(
+            serde_json::to_value(&*stats).unwrap(),
+            serde_json::json!({
+                "sentMoves":1, "sentButtons":1, "sentKeys":1, "sentWheels":1,
+                "sendErrors":0, "lastSendError":null, "viewOnly":true
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_preserves_manual_read_only_and_retries_once_unless_relocked() {
+        let (commands, mut rx) = mpsc::channel(1);
+        let mut sender = InputSender {
+            commands,
+            view_only: true,
+            diagnostics: Default::default(),
+        };
+        sender.update_pause(false, || false).await.unwrap();
+        assert!(rx.try_recv().is_err());
+        sender.view_only = false;
+        assert!(sender.update_pause(false, || true).await.is_err());
+        assert!(rx.try_recv().is_err());
+        sender.update_pause(false, || false).await.unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientDesktopMsg::SetViewOnly(false))
+        ));
+        drop(rx);
+        assert!(sender.update_pause(false, || false).await.is_err());
+        assert_eq!(sender.diagnostics.lock().unwrap().send_errors, 2);
+        assert!(sender.update_pause(false, || true).await.is_err());
+        assert_eq!(sender.diagnostics.lock().unwrap().send_errors, 3);
+    }
 
     #[test]
     fn desktop_event_identifies_the_session_and_device() {
