@@ -86,6 +86,21 @@ impl Fixture {
         easytier_peer: Option<String>,
         auth: AuthPolicy,
     ) -> Result<Self> {
+        Self::launch_with_capture(lan_ips, easytier_peer, auth, CaptureConfig {
+            mock: true,
+            width: 64,
+            height: 48,
+            fps: 10,
+            ..CaptureConfig::default()
+        }).await
+    }
+
+    async fn launch_with_capture(
+        lan_ips: Vec<String>,
+        easytier_peer: Option<String>,
+        auth: AuthPolicy,
+        capture: CaptureConfig,
+    ) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let http_bind = listener.local_addr()?;
         let base = format!("http://{http_bind}");
@@ -123,17 +138,7 @@ impl Fixture {
                 access_key: auth.fixed_password.clone().unwrap_or_default(),
                 recv_dir: files.join("shared"),
                 lan_ips,
-                capture: CaptureConfig {
-                    mock: true,
-                    width: 64,
-                    height: 48,
-                    fps: 10,
-                    lock_on_connect: false,
-                    #[cfg(target_os = "linux")]
-                    display: ":0".into(),
-                    #[cfg(target_os = "linux")]
-                    xauthority: None,
-                },
+                capture,
             },
             auth,
         )?;
@@ -211,6 +216,73 @@ impl Fixture {
         })
         .await
     }
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "captures the unlocked Windows desktop in memory over a loopback QUIC relay"]
+async fn windows_desktop_quic_relay_recovers_after_privacy() -> Result<()> {
+    miryn_media::input::enable_dpi_awareness();
+    anyhow::ensure!(!miryn_media::desktop_state::is_desktop_locked(), "unlock Windows first");
+    let fixture = Fixture::launch_with_capture(
+        vec![],
+        None,
+        AuthPolicy { fixed_password: Some(KEY.into()), approval_handler: None },
+        CaptureConfig::default(),
+    ).await?;
+    fixture.host.set_capabilities(miryn_host::config::HostCapabilities {
+        clipboard: false,
+        ..Default::default()
+    }).await;
+    let connection = fixture.bridge(BridgeMode::ServerRelay, password(KEY)).await?;
+    assert_eq!(connection.route, Route::Relay);
+    let (mut send, mut recv) = connection.open_stream(STREAM_TAG_DESKTOP, 10).await?;
+    write_frame(&mut send, &ClientDesktopMsg::Start { sharp_444: true, vdd: false }).await?;
+    for (i, privacy) in [false, true, false].into_iter().enumerate() {
+        if i != 0 {
+            write_frame(&mut send, &ClientDesktopMsg::SetOptions(DesktopOptions {
+                sharp_444: true, vdd: false, privacy_curtain: privacy,
+            })).await?;
+        }
+        let start = Instant::now();
+        timeout(Duration::from_secs(8), async {
+            loop {
+                match read_frame::<_, HostDesktopMsg>(&mut recv).await? {
+                    HostDesktopMsg::Displays(displays) => println!("Displays: {displays:?}"),
+                    HostDesktopMsg::Error(error) => anyhow::bail!("{error}"),
+                    HostDesktopMsg::Frame(frame) if frame.options.privacy_curtain == privacy => {
+                        match frame.pixels {
+                            FramePixels::Black if privacy => break,
+                            FramePixels::Black => continue,
+                            FramePixels::Jpeg(bytes) if !privacy => {
+                                println!("JPEG {}x{}, {} bytes in {:?}", frame.width, frame.height, bytes.len(), start.elapsed());
+                                let rgb = image::load_from_memory(&bytes)?.into_rgb8();
+                                anyhow::ensure!(rgb.as_raw().iter().any(|&v| v > 8), "empty desktop");
+                                break;
+                            }
+                            _ => anyhow::bail!("unexpected frame type"),
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        }).await.context("no usable desktop frame")??;
+        // Exercise the input path and lock checks without sending a real scroll or click.
+        write_frame(&mut send, &ClientDesktopMsg::Input(miryn_proto::InputEvent::MouseWheel {
+            dx: 0, dy: 0,
+        })).await?;
+    }
+    write_frame(&mut send, &ClientDesktopMsg::Stop).await?;
+    timeout(Duration::from_secs(3), async {
+        while fixture.host.input_diagnostics().received_wheels < 3 {
+            sleep(Duration::from_millis(20)).await;
+        }
+    }).await?;
+    let stats = fixture.host.input_diagnostics();
+    assert_eq!(stats.blocked_privacy, 1);
+    assert_eq!(stats.injected_ok, 2);
+    Ok(())
 }
 
 #[test]

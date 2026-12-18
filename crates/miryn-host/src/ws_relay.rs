@@ -98,6 +98,11 @@ pub async fn connect_ws_client(
     ticket: &RelayTicket,
 ) -> Result<(WsUdpGuard, SocketAddr)> {
     let url = http_to_ws_url(server_url, &ticket.session_id, "client", &ticket.token)?;
+    // Keep the large rustls/WebSocket handshake state off caller stacks (Windows GUI threads have 1 MiB stacks).
+    Box::pin(connect_ws_client_inner(url)).await
+}
+
+async fn connect_ws_client_inner(url: String) -> Result<(WsUdpGuard, SocketAddr)> {
     let (mut ws, _) = timeout(WS_CONNECT_TIMEOUT, connect_async(&url))
         .await
         .context("连接 TCP 中继超时")?
@@ -168,6 +173,10 @@ pub async fn run_ws_host(
 ) -> Result<()> {
     let target = loopback_target(host_bound_addr);
     let url = http_to_ws_url(server_url, &ticket.session_id, "host", &ticket.token)?;
+    Box::pin(run_ws_host_inner(url, target)).await
+}
+
+async fn run_ws_host_inner(url: String, target: SocketAddr) -> Result<()> {
     let (mut ws, _) = timeout(WS_CONNECT_TIMEOUT, connect_async(&url))
         .await
         .context("主机连接 TCP 中继超时")?
@@ -241,6 +250,28 @@ mod tests {
         assert_eq!(
             loopback_target("[::]:14435".parse().unwrap()),
             "[::1]:14435".parse().unwrap()
+        );
+    }
+
+    #[test]
+    fn ws_relay_futures_stay_small_on_caller_stack() {
+        let ticket = RelayTicket {
+            session_id: "s".into(),
+            relay_addr: "127.0.0.1:14433".parse().unwrap(),
+            token: "t".into(),
+            expires_at: chrono::Utc::now(),
+        };
+        let client_fut = connect_ws_client("http://127.0.0.1:8787", &ticket);
+        let host_fut = run_ws_host("http://127.0.0.1:8787", &ticket, "127.0.0.1:14435".parse().unwrap());
+        assert!(
+            std::mem::size_of_val(&client_fut) < 4096,
+            "connect_ws_client future too large: {} bytes",
+            std::mem::size_of_val(&client_fut)
+        );
+        assert!(
+            std::mem::size_of_val(&host_fut) < 4096,
+            "run_ws_host future too large: {} bytes",
+            std::mem::size_of_val(&host_fut)
         );
     }
 }

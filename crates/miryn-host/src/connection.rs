@@ -277,10 +277,18 @@ pub async fn connect_remote_with_token(
 }
 
 pub async fn connect_with_bridge(params: BridgeConnectParams<'_>) -> Result<RemoteConnection> {
-    connect_with_bridge_and_meshes(params, &mesh_endpoints_from_env()).await
+    let meshes = mesh_endpoints_from_env();
+    Box::pin(connect_with_bridge_and_meshes(params, &meshes)).await
 }
 
 pub async fn connect_with_bridge_and_meshes(
+    params: BridgeConnectParams<'_>,
+    meshes: &MeshEndpoints,
+) -> Result<RemoteConnection> {
+    Box::pin(connect_with_bridge_and_meshes_inner(params, meshes)).await
+}
+
+async fn connect_with_bridge_and_meshes_inner(
     params: BridgeConnectParams<'_>,
     meshes: &MeshEndpoints,
 ) -> Result<RemoteConnection> {
@@ -594,10 +602,13 @@ impl ControlPlane<'_> {
         ensure!(signal.target_online, "目标设备已离线");
         let ticket = signal.relay_ticket.context("节点未提供 TCP 中继凭据")?;
         let (guard, local_addr) =
-            crate::ws_relay::connect_ws_client(self.server, &ticket).await?;
-        let mut conn = timeout(Duration::from_secs(6), dial(local_addr, Some(pin), Route::TcpRelay))
-            .await
-            .context("TCP 中继 QUIC 握手超时")??;
+            Box::pin(crate::ws_relay::connect_ws_client(self.server, &ticket)).await?;
+        let mut conn = timeout(
+            Duration::from_secs(6),
+            Box::pin(dial(local_addr, Some(pin), Route::TcpRelay)),
+        )
+        .await
+        .context("TCP 中继 QUIC 握手超时")??;
         conn.retain_transport(guard);
         Ok(conn)
     }

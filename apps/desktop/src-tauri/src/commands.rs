@@ -307,7 +307,7 @@ pub struct Bootstrap {
 
 #[tauri::command]
 pub async fn get_bootstrap_state(state: State<'_, AppState>) -> Ipc<Bootstrap> {
-    Ok(bootstrap(&state).await)
+    Ok(Box::pin(bootstrap(&state)).await)
 }
 
 async fn bootstrap(state: &AppState) -> Bootstrap {
@@ -417,13 +417,13 @@ pub async fn bridge_preflight(
 ) -> Ipc<PreflightResult> {
     require_unlocked(&state).await?;
     state
-        .until_shutdown(bridge::preflight(
+        .until_shutdown(Box::pin(bridge::preflight(
             &state,
             &target_input,
             api_token.as_deref(),
             bootstrap_peer.as_deref(),
             saved_device_id.as_deref(),
-        ))
+        )))
         .await
         .map_err(|error| {
             if error
@@ -446,12 +446,12 @@ pub async fn start_public_room(
 ) -> Ipc<PublicRoomState> {
     require_unlocked(&state).await?;
     state
-        .until_shutdown(state.start_public_room(
+        .until_shutdown(Box::pin(state.start_public_room(
             bootstrap_peer.as_deref(),
             mode.unwrap_or(RoomMode::Auto),
             false,
             override_pool.as_deref(),
-        ))
+        )))
         .await
         .map_err(|error| format!("{error:#}"))
 }
@@ -460,7 +460,7 @@ pub async fn start_public_room(
 pub async fn rotate_public_room(state: State<'_, AppState>) -> Ipc<PublicRoomState> {
     require_unlocked(&state).await?;
     state
-        .until_shutdown(state.start_public_room(None, RoomMode::Auto, true, None))
+        .until_shutdown(Box::pin(state.start_public_room(None, RoomMode::Auto, true, None)))
         .await
         .map_err(display_error)
 }
@@ -470,7 +470,7 @@ pub async fn discover_easytier_nodes(
     state: State<'_, AppState>,
 ) -> Ipc<miryn_host::easytier_bridge::DiscoveryReport> {
     state
-        .until_shutdown(state.discover_easytier_nodes())
+        .until_shutdown(Box::pin(state.discover_easytier_nodes()))
         .await
         .map_err(|error| format!("{error:#}"))
 }
@@ -797,7 +797,7 @@ pub async fn start_desktop_session(
 ) -> Ipc<DesktopTelemetry> {
     require_unlocked(&state).await?;
     state
-        .until_shutdown(start_desktop(
+        .until_shutdown(Box::pin(start_desktop(
             app,
             &state,
             &device_id,
@@ -809,7 +809,7 @@ pub async fn start_desktop_session(
                 bridge: bridge_options,
                 view_only: view_only.unwrap_or(false),
             },
-        ))
+        )))
         .await
         .map_err(|error| format!("{error:#}"))
 }
@@ -842,10 +842,17 @@ async fn start_desktop(
     }
     ensure!(session.is_none(), "请先断开当前桌面会话");
     if let Some(options) = bridge_options {
-        let (connection, record) = bridge::connect(state, device_id, options).await?;
-        let remote =
-            RemoteDesktop::start(app, connection, session_id, device_id.to_owned(), sharp, vdd, view_only)
-                .await?;
+        let (connection, record) = Box::pin(bridge::connect(state, device_id, options)).await?;
+        let remote = Box::pin(RemoteDesktop::start(
+            app,
+            connection,
+            session_id,
+            device_id.to_owned(),
+            sharp,
+            vdd,
+            view_only,
+        ))
+        .await?;
         let telemetry = remote.telemetry()?;
         state
             .remember_device(record, &remote.connection, true)
@@ -861,10 +868,12 @@ async fn start_desktop(
         "该设备没有可用桌面"
     );
     if device.source == "server" {
-        let connection = state.connect_to(device_id, access_key).await?;
+        let connection = Box::pin(state.connect_to(device_id, access_key)).await?;
         let record = SavedDeviceRecord::new(device_id, Some(&device), device_id.into(), "auto");
-        let remote =
-            RemoteDesktop::start(app, connection, session_id, device.id, sharp, vdd, view_only).await?;
+        let remote = Box::pin(RemoteDesktop::start(
+            app, connection, session_id, device.id, sharp, vdd, view_only,
+        ))
+        .await?;
         let telemetry = remote.telemetry()?;
         state
             .remember_device(record, &remote.connection, true)
@@ -1901,7 +1910,7 @@ pub async fn ssh_open(
 ) -> Ipc<SshOpened> {
     require_unlocked(&state).await?;
     state
-        .until_shutdown(async {
+        .until_shutdown(Box::pin(async {
             open_ssh(
                 app,
                 &state,
@@ -1913,7 +1922,7 @@ pub async fn ssh_open(
             )
             .await
             .map_err(anyhow::Error::msg)
-        })
+        }))
         .await
         .map_err(display_error)
 }
@@ -1928,10 +1937,10 @@ async fn open_ssh(
     bridge_options: Option<ConnectOptions>,
 ) -> Ipc<SshOpened> {
     if let Some(options) = bridge_options {
-        let (connection, record) = bridge::connect(state, &device_id, options)
+        let (connection, record) = Box::pin(bridge::connect(state, &device_id, options))
             .await
             .map_err(|error| format!("{error:#}"))?;
-        return open_remote_ssh(app, state, connection, record, cols, rows)
+        return Box::pin(open_remote_ssh(app, state, connection, record, cols, rows))
             .await
             .map_err(display_error);
     }
@@ -1940,8 +1949,7 @@ async fn open_ssh(
         return Err("该设备没有可用终端".into());
     }
     if device.source == "server" {
-        let connection = state
-            .connect_to(&device_id, access_key.as_deref())
+        let connection = Box::pin(state.connect_to(&device_id, access_key.as_deref()))
             .await
             .map_err(display_error)?;
         let record = SavedDeviceRecord::new(&device_id, Some(&device), device_id.clone(), "auto");
