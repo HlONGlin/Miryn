@@ -71,12 +71,15 @@ impl Instance {
             .truncate(false)
             .open(data_dir.join("instance.guard"))?;
         let deadline = Instant::now() + STARTUP_TIMEOUT;
+        // A user-confirmed restart must wait for the previous instance to finish shutdown.
+        let restarting = cfg!(windows) && std::env::args_os().skip(1).any(|arg| arg == "--wait-for-miryn-exit")
+            && miryn_media::input::is_process_elevated();
 
         loop {
             match gate.try_lock() {
                 Ok(()) => break,
                 Err(TryLockError::WouldBlock) => {
-                    if Record::read(&marker)
+                    if !restarting && Record::read(&marker)
                         .is_some_and(|record| record.forward(link).unwrap_or(false))
                     {
                         return Ok(None);

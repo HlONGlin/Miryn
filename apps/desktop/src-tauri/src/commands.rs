@@ -13,6 +13,7 @@ use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use miryn_host::{
     connection::RemoteConnection,
+    session::RemoteInputDiagnosticsSnapshot,
     file::{self, send_file, FileReceipt, MAX_FILE_BYTES},
     protocol::{
         ClientDesktopMsg, DesktopOptions, DisplayInfo, QuicIo, RemoteFileEntry, STREAM_TAG_FILE,
@@ -530,6 +531,7 @@ pub async fn set_connection_config(
 
 #[tauri::command]
 pub async fn set_host_enabled(state: State<'_, AppState>, enabled: bool) -> Ipc<Bootstrap> {
+    let _transition = state.lock_transition.lock().await;
     require_unlocked(&state).await?;
     state
         .set_host_enabled(enabled)
@@ -550,6 +552,79 @@ pub async fn set_lock_on_connect(state: State<'_, AppState>, enabled: bool) -> I
         .await
         .map_err(display_error)?;
     Ok(bootstrap(&state).await)
+}
+
+#[tauri::command]
+pub async fn get_host_input_diagnostics(
+    state: State<'_, AppState>,
+) -> Ipc<RemoteInputDiagnosticsSnapshot> {
+    require_unlocked(&state).await?;
+    Ok(state.input_diagnostics(false).await)
+}
+
+#[tauri::command]
+pub async fn reset_host_input_diagnostics(
+    state: State<'_, AppState>,
+) -> Ipc<RemoteInputDiagnosticsSnapshot> {
+    require_unlocked(&state).await?;
+    Ok(state.input_diagnostics(true).await)
+}
+
+#[cfg(windows)]
+#[tauri::command]
+pub async fn restart_as_administrator(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Ipc<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+
+    if window.label() != "main" || !window.is_focused().map_err(display_error)? {
+        return Err("请在本机主窗口操作".into());
+    }
+    let _transition = state.lock_transition.lock().await;
+    require_unlocked(&state).await?;
+    if miryn_media::input::is_process_elevated() {
+        return Err("当前已使用管理员权限".into());
+    }
+    if state.config().await.host_enabled || state.host_port().await.is_some()
+        || state.remote_session_lock_status().await.active_session
+        || state.desktop.lock().await.is_some() || !state.pty_sessions.lock().await.is_empty()
+    {
+        return Err("请先断开会话并关闭本机被控服务，再在本机确认重启".into());
+    }
+
+    let exe: Vec<u16> = std::env::current_exe().map_err(display_error)?
+        .as_os_str().encode_wide().chain([0]).collect();
+    let (reply, result) = tokio::sync::oneshot::channel();
+    let owner = window.hwnd().map_err(display_error)?.0 as usize;
+    // Use the GUI thread's COM apartment and only this executable with a fixed argument.
+    app.run_on_main_thread(move || {
+        let accepted = unsafe {
+            ShellExecuteW(
+                owner as _,
+                windows_sys::w!("runas"),
+                exe.as_ptr(),
+                windows_sys::w!("--wait-for-miryn-exit"),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            ) as isize
+        };
+        let _ = reply.send(accepted);
+    }).map_err(display_error)?;
+    let code = result.await.map_err(display_error)?;
+    if code <= 32 {
+        return Err(format!("已取消或未能启动管理员进程（系统返回 {code}），当前进程继续运行"));
+    }
+    drop(_transition);
+    if state.begin_shutdown() {
+        if timeout(Duration::from_secs(3), state.shutdown()).await.is_err() {
+            state.release_instance();
+        }
+        app.exit(0);
+    }
+    Ok(())
 }
 
 #[tauri::command]

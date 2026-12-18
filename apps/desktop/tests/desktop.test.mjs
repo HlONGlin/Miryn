@@ -235,3 +235,124 @@ test('renderer reports blackout transitions for remote lock screen and resumes o
   assert.deepEqual(transitions, [true, false, true]);
   renderer.dispose();
 });
+
+import { readFileSync } from 'node:fs';
+import ts from 'typescript';
+
+// Run the actual hook bodies with deterministic pointer timing and a fake IPC boundary.
+function inputHarness(mobile, mode = 'trackpad', captureFails = false, dispatch = async () => {}) {
+  const name = mobile ? 'useMobileDesktopInput' : 'useRemoteInput';
+  const source = readFileSync(new URL('../src/lib/' + name + '.ts', import.meta.url), 'utf8');
+  const { outputText } = ts.transpileModule(source, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+  });
+  const log = [], errors = [], cleanup = [];
+  const win = Object.assign(new EventTarget(), { matchMedia: () => ({ matches: true }), setTimeout });
+  const react = {
+    useState: value => [value, () => {}], useRef: current => ({ current }),
+    useEffect: setup => { const stop = setup(); if (stop) cleanup.push(stop); },
+  };
+  const api = { isAndroid: mobile, bridge: { desktopInput: event => { log.push(event); return dispatch(event); } } };
+  let now = 1000;
+  const hooks = {};
+  new Function('exports', 'require', 'window', 'document', 'performance', 'requestAnimationFrame', 'cancelAnimationFrame', outputText)(
+    hooks, id => id === 'react' ? react : api, win, new EventTarget(), { now: () => now }, () => 1, () => {},
+  );
+  const onError = error => errors.push(error);
+  const events = mobile ? hooks[name]('device', true, mode, onError).events :
+    hooks[name]('device', true, false, () => {}, onError);
+  const event = {
+    pointerId: 4, pointerType: mobile ? 'touch' : 'mouse', button: 0, clientX: 25, clientY: 75,
+    preventDefault() {},
+    currentTarget: {
+      width: 100, height: 100, clientWidth: 100, clientHeight: 100, focus() {},
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 100 }),
+      setPointerCapture() { if (captureFails) throw Error('capture'); },
+    },
+  };
+  return {
+    log, errors, events, event, win, buttons: () => log.flatMap(e => e.MouseButton ? [e.MouseButton.pressed] : []),
+    tap(ms) { events.onPointerDown(event); now += ms; events.onPointerUp(event); },
+    stop() { cleanup.forEach(stop => stop()); },
+  };
+}
+
+test('Android slow taps retain move/down/up order, long holds are not taps', async () => {
+  for (const mode of ['direct', 'trackpad']) {
+    const h = inputHarness(true, mode);
+    h.tap(350);
+    await settle();
+    assert.deepEqual(h.buttons(), [true, false]);
+    assert.equal(h.log[0].MouseMove.x, mode === 'direct' ? 16384 : 32768);
+    h.stop();
+    const hold = inputHarness(true, mode);
+    hold.tap(700);
+    await settle();
+    assert.deepEqual(hold.buttons(), []);
+    hold.stop();
+  }
+});
+
+test('Android capture failures cancel the gesture and throttle errors', async () => {
+  const h = inputHarness(true, 'direct', true);
+  h.tap(100);
+  h.tap(100);
+  await settle();
+  assert.equal(h.errors.length, 1);
+  assert.deepEqual(h.buttons(), []);
+  h.stop();
+});
+
+test('touch reset discards queued clicks and pairs dispatched presses', async () => {
+  for (const blockPress of [false, true]) {
+    let resume;
+    const h = inputHarness(true, 'direct', false, event => {
+      if (blockPress ? event.MouseButton?.pressed : event.MouseMove) return new Promise(resolve => { resume = resolve; });
+    });
+    h.tap(100);
+    await settle();
+    h.events.onPointerCancel();
+    resume();
+    await settle();
+    assert.deepEqual(h.buttons(), blockPress ? [true, false] : []);
+    h.stop();
+  }
+});
+
+test('mouse capture failure releases once on window pointerup or cancel', async () => {
+  for (const cancel of [true, false]) {
+    const h = inputHarness(false, undefined, true);
+    h.events.onPointerDown(h.event);
+    if (cancel) h.events.onPointerCancel();
+    h.win.dispatchEvent(Object.assign(new Event('pointerup'), { pointerId: h.event.pointerId }));
+    h.events.onLostPointerCapture();
+    await settle();
+    assert.deepEqual(h.buttons(), [true, false]);
+    h.stop();
+  }
+});
+
+test('failed positioning throttles IPC errors and does not dispatch a stale press', async () => {
+  const h = inputHarness(true, 'direct', false, async () => { throw Error('offline'); });
+  h.tap(100);
+  await settle();
+  h.tap(100);
+  await settle();
+  assert.equal(h.errors.length, 1);
+  assert.deepEqual(h.buttons(), []);
+  h.stop();
+});
+
+test('reset does not duplicate an in-flight touch release', async () => {
+  let resume;
+  const h = inputHarness(true, 'trackpad', false, event => {
+    if (event.MouseButton?.pressed === false && !resume) return new Promise(resolve => { resume = resolve; });
+  });
+  h.tap(100);
+  await settle();
+  h.events.onPointerCancel();
+  resume();
+  await settle();
+  assert.deepEqual(h.buttons(), [true, false]);
+  h.stop();
+});

@@ -31,6 +31,8 @@ function bitmap(canvas: HTMLCanvasElement) {
   return { width, height, x: rect.left + (rect.width - width) / 2, y: rect.top + (rect.height - height) / 2 };
 }
 
+const TAP_MAX_MS = 450;
+const TAP_SLOP_PX = 8;
 const MIN_SCALE = 0.5;
 const MAX_SCALE = 4;
 
@@ -57,7 +59,7 @@ function smoothVelocity(previous: Velocity, dx: number, dy: number, now: number)
   };
 }
 
-export function useMobileDesktopInput(deviceId: string, enabled: boolean, mode: TouchMode) {
+export function useMobileDesktopInput(deviceId: string, enabled: boolean, mode: TouchMode, onError?: (error: unknown) => void) {
   const [viewport, setViewport] = useState(fit);
   const [cursor, setCursor] = useState<Point | null>(null);
   const input = useRef({
@@ -80,7 +82,16 @@ export function useMobileDesktopInput(deviceId: string, enabled: boolean, mode: 
     wheelPending: 0,
     viewPending: false,
   }).current;
-  const output = useRef({ queue: [] as DesktopInput[], sending: false }).current;
+  const output = useRef({
+    queue: [] as DesktopInput[], sending: false, held: new Set<MouseButton>(), lastError: -Infinity,
+  }).current;
+
+  function report(error: unknown) {
+    const now = performance.now();
+    if (now - output.lastError < 3000) return;
+    output.lastError = now;
+    onError?.(error);
+  }
 
   async function drain() {
     if (output.sending) return;
@@ -88,7 +99,19 @@ export function useMobileDesktopInput(deviceId: string, enabled: boolean, mode: 
     try {
       while (output.queue.length) {
         const event = output.queue.shift()!;
-        try { await bridge.desktopInput(event, deviceId); } catch { /* The session may have closed. */ }
+        // Count an in-flight press before awaiting IPC so reset can pair it with a release.
+        if ('MouseButton' in event) {
+          if (event.MouseButton.pressed) output.held.add(event.MouseButton.button);
+          else output.held.delete(event.MouseButton.button);
+        }
+        try {
+          await bridge.desktopInput(event, deviceId);
+        } catch (error) {
+          if ('MouseButton' in event && !event.MouseButton.pressed) output.held.add(event.MouseButton.button);
+          // Never click the previous cursor location after a failed positioning request.
+          if ('MouseMove' in event) reset();
+          report(error);
+        }
       }
     } finally { output.sending = false; }
   }
@@ -192,8 +215,8 @@ export function useMobileDesktopInput(deviceId: string, enabled: boolean, mode: 
     input.pointer = input.wheel = zero;
     input.movePending = false;
     input.wheelPending = 0;
-    output.queue = output.queue.filter((event) => !('MouseMove' in event || 'MouseWheel' in event));
-    if (input.dragging) button(false);
+    output.queue.length = 0;
+    for (const name of output.held) button(false, name);
     input.dragging = false;
     input.suppress = false;
     input.lastTap = 0;
@@ -233,7 +256,13 @@ export function useMobileDesktopInput(deviceId: string, enabled: boolean, mode: 
     if (event.pointerType !== 'touch' || !enabled || input.contacts.size >= 2) return;
     event.preventDefault();
     const canvas = event.currentTarget;
-    canvas.setPointerCapture(event.pointerId);
+    try {
+      canvas.setPointerCapture(event.pointerId);
+    } catch (error) {
+      reset();
+      report(error);
+      return;
+    }
     input.canvas = canvas;
     input.momentum = undefined;
     input.snap = false;
@@ -308,7 +337,7 @@ export function useMobileDesktopInput(deviceId: string, enabled: boolean, mode: 
       return;
     }
     if (input.suppress) return;
-    if (distance(previous.start, next) > 6) input.moved = true;
+    if (distance(previous.start, next) > TAP_SLOP_PX) input.moved = true;
     if (!input.moved) return;
     if (mode === 'direct') {
       if (input.view.scale > 1) {
@@ -362,7 +391,8 @@ export function useMobileDesktopInput(deviceId: string, enabled: boolean, mode: 
       input.dragging = false;
       input.lastTap = 0;
       if (!input.moved) touchFeedback();
-    } else if (!input.moved && now - finger.when < 280) {
+    } else if (!input.moved && now - finger.when <= TAP_MAX_MS &&
+        distance(finger.start, { x: event.clientX, y: event.clientY }) <= TAP_SLOP_PX) {
       const target = absolute(event);
       if (mode === 'trackpad' || target?.inside) {
         const point = mode === 'trackpad' ? input.point : target!;

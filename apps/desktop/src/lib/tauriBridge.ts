@@ -284,7 +284,26 @@ function subscribe<T>(name: string, callback: (event: T) => void): Promise<() =>
   return Promise.resolve(() => previewTerminal.removeEventListener(name, listener));
 }
 
+export interface HostInputDiagnostics {
+  receivedMoves: number;
+  receivedButtons: number;
+  receivedKeys: number;
+  receivedWheels: number;
+  blockedViewOnly: number;
+  blockedPrivacy: number;
+  blockedOsLock: number;
+  blockedSessionLock: number;
+  injectedOk: number;
+  skippedLocked: number;
+  injectedErr: number;
+  lastError: string | null;
+  processElevated: boolean;
+}
+
 export const bridge = {
+  hostInputDiagnostics: () => invoke<HostInputDiagnostics>('get_host_input_diagnostics'),
+  resetHostInputDiagnostics: () => invoke<HostInputDiagnostics>('reset_host_input_diagnostics'),
+  restartAsAdministrator: () => invoke<void>('restart_as_administrator'),
   androidControlStatus: () => invoke<{ capture: boolean; accessibility: boolean }>('android_control_status'),
   androidControlChanged: (callback: () => void) => subscribe('android-control-changed', callback),
   androidCapture: (enabled: boolean) => invoke<void>('android_capture_permission', { enabled }),

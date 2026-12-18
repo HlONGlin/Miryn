@@ -28,8 +28,10 @@ use miryn_host::{
         discover_lan_peers, discover_subnet_peers, local_lan_ipv4s, probe_discovery_ips,
         usable_discovery_ip, LanDiscoveredPeer,
     },
-    session::{Host, RemoteSessionLockMode, RemoteSessionLockStatus},
+    session::{Host, RemoteInputDiagnosticsSnapshot, RemoteSessionLockStatus},
 };
+#[cfg(not(target_os = "android"))]
+use miryn_host::session::RemoteSessionLockMode;
 use miryn_media::{
     capture::mock::MockCapturer,
     encoder::MockEncoder,
@@ -1609,6 +1611,21 @@ impl AppState {
             running.host.set_lock_on_connect(enabled);
         }
         Ok(())
+    }
+
+    pub(crate) async fn input_diagnostics(&self, reset: bool) -> RemoteInputDiagnosticsSnapshot {
+        let host = self.host.lock().await;
+        if let Some(running) = host.as_ref().filter(|host| !host.task.inner().is_finished()) {
+            if reset {
+                running.host.reset_input_diagnostics();
+            }
+            running.host.input_diagnostics()
+        } else {
+            RemoteInputDiagnosticsSnapshot {
+                process_elevated: miryn_media::input::is_process_elevated(),
+                ..Default::default()
+            }
+        }
     }
 
     pub async fn remote_session_lock_status(&self) -> RemoteSessionLockStatus {

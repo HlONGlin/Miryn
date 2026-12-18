@@ -3,14 +3,17 @@ use std::{
     net::{Ipv6Addr, SocketAddr, UdpSocket},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU16, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering},
         Arc, Mutex as StdMutex,
     },
     time::{Duration, Instant},
 };
 
 use anyhow::{bail, ensure, Context, Result};
-use miryn_media::vdd::{validate_resolution, VddController};
+use miryn_media::{
+    input::InjectOutcome,
+    vdd::{validate_resolution, VddController},
+};
 use miryn_proto::{
     read_frame, write_frame, HeartbeatRequest, InputEvent, PlatformKind, RegisterDeviceRequest,
     RegisterDeviceResponse, RelayRole, RelayTicket, VddAction,
@@ -280,6 +283,134 @@ impl RemoteLockGate {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteInputDiagnosticsSnapshot {
+    pub received_moves: u64,
+    pub received_buttons: u64,
+    pub received_keys: u64,
+    pub received_wheels: u64,
+    pub blocked_view_only: u64,
+    pub blocked_privacy: u64,
+    pub blocked_os_lock: u64,
+    pub blocked_session_lock: u64,
+    pub injected_ok: u64,
+    pub skipped_locked: u64,
+    pub injected_err: u64,
+    pub last_error: Option<String>,
+    pub process_elevated: bool,
+}
+
+#[derive(Default)]
+pub struct RemoteInputDiagnostics {
+    received_moves: AtomicU64,
+    received_buttons: AtomicU64,
+    received_keys: AtomicU64,
+    received_wheels: AtomicU64,
+    blocked_view_only: AtomicU64,
+    blocked_privacy: AtomicU64,
+    blocked_os_lock: AtomicU64,
+    blocked_session_lock: AtomicU64,
+    injected_ok: AtomicU64,
+    skipped_locked: AtomicU64,
+    injected_err: AtomicU64,
+    last_error: StdMutex<Option<String>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InputBlockReason {
+    ViewOnly,
+    Privacy,
+    OsLock,
+    SessionLock,
+}
+
+impl RemoteInputDiagnostics {
+    fn record_received(&self, event: &InputEvent) {
+        match event {
+            InputEvent::MouseMove { .. } => {
+                self.received_moves.fetch_add(1, Ordering::Relaxed);
+            }
+            InputEvent::MouseButton { .. } => {
+                self.received_buttons.fetch_add(1, Ordering::Relaxed);
+            }
+            InputEvent::Key { .. } => {
+                self.received_keys.fetch_add(1, Ordering::Relaxed);
+            }
+            InputEvent::MouseWheel { .. } => {
+                self.received_wheels.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn record_blocked(&self, reason: InputBlockReason) {
+        match reason {
+            InputBlockReason::ViewOnly => {
+                self.blocked_view_only.fetch_add(1, Ordering::Relaxed);
+            }
+            InputBlockReason::Privacy => {
+                self.blocked_privacy.fetch_add(1, Ordering::Relaxed);
+            }
+            InputBlockReason::OsLock => {
+                self.blocked_os_lock.fetch_add(1, Ordering::Relaxed);
+            }
+            InputBlockReason::SessionLock => {
+                self.blocked_session_lock.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn record_injected_ok(&self) {
+        self.injected_ok.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_skipped_locked(&self) {
+        self.skipped_locked.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_error(&self, error: &anyhow::Error) {
+        self.injected_err.fetch_add(1, Ordering::Relaxed);
+        *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(error.to_string());
+    }
+
+    pub fn snapshot(&self) -> RemoteInputDiagnosticsSnapshot {
+        RemoteInputDiagnosticsSnapshot {
+            received_moves: self.received_moves.load(Ordering::Relaxed),
+            received_buttons: self.received_buttons.load(Ordering::Relaxed),
+            received_keys: self.received_keys.load(Ordering::Relaxed),
+            received_wheels: self.received_wheels.load(Ordering::Relaxed),
+            blocked_view_only: self.blocked_view_only.load(Ordering::Relaxed),
+            blocked_privacy: self.blocked_privacy.load(Ordering::Relaxed),
+            blocked_os_lock: self.blocked_os_lock.load(Ordering::Relaxed),
+            blocked_session_lock: self.blocked_session_lock.load(Ordering::Relaxed),
+            injected_ok: self.injected_ok.load(Ordering::Relaxed),
+            skipped_locked: self.skipped_locked.load(Ordering::Relaxed),
+            injected_err: self.injected_err.load(Ordering::Relaxed),
+            last_error: self
+                .last_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+            process_elevated: miryn_media::input::is_process_elevated(),
+        }
+    }
+
+    pub fn reset(&self) {
+        self.received_moves.store(0, Ordering::Relaxed);
+        self.received_buttons.store(0, Ordering::Relaxed);
+        self.received_keys.store(0, Ordering::Relaxed);
+        self.received_wheels.store(0, Ordering::Relaxed);
+        self.blocked_view_only.store(0, Ordering::Relaxed);
+        self.blocked_privacy.store(0, Ordering::Relaxed);
+        self.blocked_os_lock.store(0, Ordering::Relaxed);
+        self.blocked_session_lock.store(0, Ordering::Relaxed);
+        self.injected_ok.store(0, Ordering::Relaxed);
+        self.skipped_locked.store(0, Ordering::Relaxed);
+        self.injected_err.store(0, Ordering::Relaxed);
+        *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
 #[derive(Clone)]
 pub struct Host {
     config: Arc<HostConfig>,
@@ -296,6 +427,7 @@ pub struct Host {
     capabilities: Arc<RwLock<HostCapabilities>>,
     lock_on_connect: Arc<AtomicBool>,
     remote_lock: Arc<RemoteSessionLockController>,
+    input_diag: Arc<RemoteInputDiagnostics>,
 }
 
 fn bind_direct_socket(addr: SocketAddr) -> std::io::Result<UdpSocket> {
@@ -358,6 +490,7 @@ impl Host {
             capabilities: Arc::new(RwLock::new(HostCapabilities::from_env())),
             lock_on_connect,
             remote_lock: Arc::new(RemoteSessionLockController::default()),
+            input_diag: Arc::new(RemoteInputDiagnostics::default()),
         })
     }
 
@@ -367,6 +500,14 @@ impl Host {
 
     pub fn remote_lock_controller(&self) -> Arc<RemoteSessionLockController> {
         self.remote_lock.clone()
+    }
+
+    pub fn input_diagnostics(&self) -> RemoteInputDiagnosticsSnapshot {
+        self.input_diag.snapshot()
+    }
+
+    pub fn reset_input_diagnostics(&self) {
+        self.input_diag.reset();
     }
 
     pub fn set_lock_on_connect(&self, enabled: bool) {
@@ -920,6 +1061,7 @@ impl Host {
                     is_relay,
                     self.lock_on_connect.load(Ordering::Acquire),
                     self.remote_lock.clone(),
+                    self.input_diag.clone(),
                 )
                 .await
             }
@@ -1347,6 +1489,7 @@ async fn serve_desktop(
     is_relay: bool,
     lock_on_connect: bool,
     remote_lock: Arc<RemoteSessionLockController>,
+    input_diag: Arc<RemoteInputDiagnostics>,
 ) -> Result<()> {
     let ClientDesktopMsg::Start { sharp_444, vdd } =
         timeout(Duration::from_secs(5), read_frame(&mut recv)).await??
@@ -1540,10 +1683,14 @@ async fn serve_desktop(
                                 let was_blocked = remote_gate.is_blocked();
                                 if remote_gate.observe_os_lock(os_locked, Instant::now()) {
                                     let now_blocked = remote_gate.is_blocked();
+                                    if !was_blocked && now_blocked {
+                                        release_input(&mut input, &mut pressed).await;
+                                    }
                                     tracing::info!(mode = ?remote_gate.status().mode, os_locked, "remote session lock gate transitioned");
                                     remote_lock.publish(remote_gate.status());
                                     let _ = gate_locked_tx.send_replace(now_blocked);
                                     if was_blocked && !now_blocked {
+                                        pressed.clear();
                                         keyframe_requests.send_modify(|value| *value = value.wrapping_add(1));
                                     }
                                 }
@@ -1593,9 +1740,13 @@ async fn serve_desktop(
                                     let was_blocked = remote_gate.is_blocked();
                                     if remote_gate.observe_os_lock(now_locked, Instant::now()) {
                                         let now_blocked = remote_gate.is_blocked();
+                                        if !was_blocked && now_blocked {
+                                            release_input(&mut input, &mut pressed).await;
+                                        }
                                         remote_lock.publish(remote_gate.status());
                                         let _ = gate_locked_tx.send_replace(now_blocked);
                                         if was_blocked && !now_blocked {
+                                            pressed.clear();
                                             keyframe_requests.send_modify(|value| *value = value.wrapping_add(1));
                                         }
                                     }
@@ -1620,8 +1771,18 @@ async fn serve_desktop(
                         options.send_replace(next);
                     }
                     ClientDesktopMsg::Input(event) => {
-                        let blocked = view_only || options.borrow().privacy_curtain || host_locked || remote_gate.is_blocked();
-                        apply_desktop_input(&mut input, &mut pressed, event, blocked).await;
+                        let block_reason = if view_only {
+                            Some(InputBlockReason::ViewOnly)
+                        } else if options.borrow().privacy_curtain {
+                            Some(InputBlockReason::Privacy)
+                        } else if host_locked {
+                            Some(InputBlockReason::OsLock)
+                        } else if remote_gate.is_blocked() {
+                            Some(InputBlockReason::SessionLock)
+                        } else {
+                            None
+                        };
+                        apply_desktop_input(&mut input, &mut pressed, event, block_reason, &input_diag).await;
                     }
                     ClientDesktopMsg::SetViewOnly(flag) => {
                         view_only = flag;
@@ -1848,14 +2009,26 @@ async fn apply_desktop_input(
     input: &mut DesktopInput,
     pressed: &mut HashMap<String, InputEvent>,
     event: InputEvent,
-    blocked: bool,
+    block_reason: Option<InputBlockReason>,
+    diag: &RemoteInputDiagnostics,
 ) {
-    if blocked {
+    diag.record_received(&event);
+    if let Some(reason) = block_reason {
+        diag.record_blocked(reason);
         return;
     }
     match input.inject(&event).await {
-        Ok(()) => track_input(pressed, event),
-        Err(error) => tracing::warn!(%error, "desktop input injection failed"),
+        Ok(InjectOutcome::Injected) => {
+            diag.record_injected_ok();
+            track_input(pressed, event);
+        }
+        Ok(InjectOutcome::SkippedLocked) => {
+            diag.record_skipped_locked();
+        }
+        Err(error) => {
+            diag.record_error(&error);
+            tracing::warn!(%error, "desktop input injection failed");
+        }
     }
 }
 
@@ -1959,10 +2132,90 @@ mod tests {
             button: MouseButton::Left,
             pressed: true,
         };
-        apply_desktop_input(&mut input, &mut pressed, click(), view_only).await;
+        let diag = RemoteInputDiagnostics::default();
+        apply_desktop_input(
+            &mut input,
+            &mut pressed,
+            click(),
+            view_only.then_some(InputBlockReason::ViewOnly),
+            &diag,
+        )
+        .await;
         assert!(pressed.is_empty());
-        apply_desktop_input(&mut input, &mut pressed, click(), false).await;
+        assert_eq!(diag.snapshot().blocked_view_only, 1);
+        assert_eq!(diag.snapshot().injected_ok, 0);
+        apply_desktop_input(&mut input, &mut pressed, click(), None, &diag).await;
         assert_eq!(pressed.len(), 1);
+        assert_eq!(diag.snapshot().received_buttons, 2);
+        assert_eq!(diag.snapshot().injected_ok, 1);
+    }
+
+    #[tokio::test]
+    async fn input_diagnostics_separates_block_reasons_and_resets_cleanly() {
+        let config = CaptureConfig {
+            mock: true,
+            ..CaptureConfig::default()
+        };
+        let display = Capture::new(config.clone()).displays().await.remove(0);
+        let mut input = DesktopInput::new(config, display);
+        let mut pressed = HashMap::new();
+        let diag = RemoteInputDiagnostics::default();
+
+        apply_desktop_input(
+            &mut input,
+            &mut pressed,
+            InputEvent::MouseMove { x: 10, y: 20, normalized: true },
+            Some(InputBlockReason::SessionLock),
+            &diag,
+        )
+        .await;
+        apply_desktop_input(
+            &mut input,
+            &mut pressed,
+            InputEvent::MouseButton { button: MouseButton::Left, pressed: true },
+            Some(InputBlockReason::OsLock),
+            &diag,
+        )
+        .await;
+        apply_desktop_input(
+            &mut input,
+            &mut pressed,
+            InputEvent::Key {
+                code: "KeyA".into(),
+                pressed: true,
+                ctrl: false,
+                alt: false,
+                shift: false,
+                meta: false,
+            },
+            Some(InputBlockReason::Privacy),
+            &diag,
+        )
+        .await;
+        apply_desktop_input(
+            &mut input,
+            &mut pressed,
+            InputEvent::MouseWheel { dx: 0, dy: 120 },
+            None,
+            &diag,
+        )
+        .await;
+
+        let snap = diag.snapshot();
+        assert_eq!(snap.received_moves, 1);
+        assert_eq!(snap.received_buttons, 1);
+        assert_eq!(snap.received_keys, 1);
+        assert_eq!(snap.received_wheels, 1);
+        assert_eq!(snap.blocked_session_lock, 1);
+        assert_eq!(snap.blocked_os_lock, 1);
+        assert_eq!(snap.blocked_privacy, 1);
+        assert_eq!(snap.injected_ok, 1);
+
+        diag.reset();
+        let cleared = diag.snapshot();
+        assert_eq!(cleared.received_moves, 0);
+        assert_eq!(cleared.blocked_session_lock, 0);
+        assert_eq!(cleared.injected_ok, 0);
     }
 
     #[test]

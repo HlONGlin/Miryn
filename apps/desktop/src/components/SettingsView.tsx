@@ -6,6 +6,7 @@ import {
   isAndroid,
   isNative,
   type AppVersionInfo,
+  type HostInputDiagnostics,
   type AutostartStatus,
   type Chrome,
   type FileTransferDirInfo,
@@ -358,6 +359,7 @@ export function SettingsView() {
             </div>
           </div>
         </div>
+        {isNative && <InputDiagnostics windows={versionInfo?.platform === 'Windows'} />}
         <SettingsEnhancements />
 
         <div className="panel-card">
@@ -402,4 +404,109 @@ export function SettingsView() {
         </div>
       </section>
   );
+}
+
+const emptyHits = { down: 0, up: 0, click: 0 };
+
+function InputDiagnostics({ windows }: { windows: boolean }) {
+  const { hostRunning, hostEnabled, lockState, activeSession, notify } = useMirynStore();
+  const [snapshot, setSnapshot] = useState<HostInputDiagnostics>();
+  const [hits, setHits] = useState(emptyHits);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const [confirmRestart, setConfirmRestart] = useState(false);
+
+  useEffect(() => {
+    if (!expanded || lockState.locked || hostEnabled || hostRunning || activeSession) setConfirmRestart(false);
+    if (!expanded || lockState.locked || busy) return;
+    let active = true;
+    let timer: number;
+    async function refresh() {
+      try {
+        if (document.hidden) return;
+        const next = await bridge.hostInputDiagnostics();
+        if (active) {
+          setSnapshot(next);
+          setError('');
+        }
+      } catch (err) {
+        if (active) setError(errorText(err));
+      } finally {
+        if (active) timer = window.setTimeout(refresh, 1000);
+      }
+    }
+    void refresh();
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [expanded, lockState.locked, busy, hostRunning, hostEnabled, activeSession]);
+
+  async function clear() {
+    setBusy(true);
+    try {
+      setSnapshot(await bridge.resetHostInputDiagnostics());
+      setHits(emptyHits);
+      setError('');
+    } catch (err) { notify(errorText(err)); }
+    finally { setBusy(false); }
+  }
+
+  async function restart() {
+    setConfirmRestart(false);
+    setBusy(true);
+    try { await bridge.restartAsAdministrator(); }
+    catch (err) { notify(errorText(err)); }
+    finally { setBusy(false); }
+  }
+
+  const idle = !hostEnabled && !hostRunning && !activeSession;
+  return <details className="panel-card" onToggle={event => setExpanded(event.currentTarget.open)}>
+    <summary className="setting-title" style={{ cursor: 'pointer' }}>远控输入诊断与本地点击靶标</summary>
+    <p className="setting-desc" style={{ marginBlock: 10 }}>
+      {hostRunning ? '本机被控服务运行中，每秒刷新。' : '本机被控服务已停止，仍可在本机测试点击。'}
+      清零后，请让远端单击下方按钮一次。接收和系统调用按事件计数，按下与松开各计一次。靶标只统计此按钮收到的事件，包含本机操作。
+    </p>
+    {error && <p role="alert" className="bridge-error">{error}</p>}
+    {snapshot && <>
+      {windows && <div className="setting-title">当前进程 · {snapshot.processElevated ? '管理员权限' : '普通用户权限'}</div>}
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(152px,1fr))', gap: 12, marginBlock: 14 }}>
+        {([
+          ['主机接收', [['鼠标移动', snapshot.receivedMoves], ['鼠标按键', snapshot.receivedButtons],
+            ['键盘', snapshot.receivedKeys], ['滚轮', snapshot.receivedWheels]]],
+          ['策略拦截', [['只读', snapshot.blockedViewOnly], ['隐私模式', snapshot.blockedPrivacy],
+            ['系统锁定', snapshot.blockedOsLock], ['会话锁定', snapshot.blockedSessionLock]]],
+          ['系统调用', [['调用成功', snapshot.injectedOk], ['锁定跳过', snapshot.skippedLocked],
+            ['调用失败', snapshot.injectedErr]]],
+        ] as const).map(([title, rows]) => <div key={title}>
+          <div className="setting-title">{title}</div>
+          {rows.map(([label, count]) => <div key={label} className="setting-desc flex justify-between">
+            <span>{label}</span><span className="mono">{count}</span>
+          </div>)}
+        </div>)}
+      </div>
+      {snapshot.lastError && <p className="bridge-error" style={{ overflowWrap: 'anywhere' }}>最近错误 · {snapshot.lastError}</p>}
+    </>}
+    <button type="button" className="btn btn-primary" style={{ width: '100%', minHeight: 64, touchAction: 'manipulation' }}
+      disabled={busy} onPointerDown={() => setHits(h => ({ ...h, down: h.down + 1 }))}
+      onPointerUp={() => setHits(h => ({ ...h, up: h.up + 1 }))}
+      onClick={() => setHits(h => ({ ...h, click: h.click + 1 }))}>点击这里测试</button>
+    <div className="flex items-center justify-between gap-2" style={{ marginTop: 10 }}>
+      <output className="mono" aria-live="polite">按下 {hits.down} · 松开 {hits.up} · 点击 {hits.click}</output>
+      <button className="btn btn-secondary" disabled={busy} onClick={() => void clear()}>全部清零</button>
+    </div>
+    {windows && snapshot && !snapshot.processElevated && <>
+      <p className="setting-desc" style={{ marginBlock: 10 }}>
+        Windows 用户界面特权隔离（UIPI）或安全防护可能影响输入。系统调用成功也不代表目标窗口已收到点击。
+        如需更高权限，请先断开会话并关闭本机被控服务，然后在本机操作。重启将关闭其他活动任务。
+      </p>
+      {confirmRestart && idle ? <div>
+        <p className="setting-desc">重启后被控服务仍关闭。管理员权限不保证点击生效。</p>
+        <div className="flex gap-2">
+          <button type="button" className="btn btn-secondary" onClick={() => setConfirmRestart(false)}>取消</button>
+          <button type="button" className="btn btn-primary" disabled={busy} onClick={() => void restart()}>继续并请求系统确认</button>
+        </div>
+      </div> : <button type="button" className="btn btn-secondary" disabled={busy || !idle} onClick={() => setConfirmRestart(true)}>
+        以管理员身份重启本机端（需系统 UAC 确认）
+      </button>}
+    </>}
+  </details>;
 }

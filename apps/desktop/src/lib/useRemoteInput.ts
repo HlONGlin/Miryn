@@ -32,6 +32,7 @@ export function useRemoteInput(
   const writes = useRef(Promise.resolve());
   const keys = useRef(new Set<string>());
   const pressed = useRef(new Set<MouseButton>());
+  const uncaptured = useRef(new Set<number>());
   const lastErrorAt = useRef(0);
 
   function send(event: DesktopInput) {
@@ -77,10 +78,13 @@ export function useRemoteInput(
       try {
         event.currentTarget.setPointerCapture(event.pointerId);
       } catch {
-        // Some WebViews reject pointer capture for non-primary or synthetic events; keep clicking functional.
+        uncaptured.current.add(event.pointerId);
       }
       pressed.current.add(button);
-    } else if (!pressed.current.delete(button)) return;
+    } else {
+      uncaptured.current.delete(event.pointerId);
+      if (!pressed.current.delete(button)) return;
+    }
     event.preventDefault();
     pending.current = point;
     void flushMove();
@@ -97,6 +101,7 @@ export function useRemoteInput(
 
   function releasePointer() {
     pending.current = undefined;
+    uncaptured.current.clear();
     for (const button of pressed.current) void send({ MouseButton: { button, pressed: false } });
     pressed.current.clear();
   }
@@ -109,10 +114,17 @@ export function useRemoteInput(
 
   useEffect(() => {
     if (!enabled) return;
+    const endOutside = (event: globalThis.PointerEvent) => {
+      if (uncaptured.current.has(event.pointerId)) releasePointer();
+    };
+    window.addEventListener('pointerup', endOutside);
+    window.addEventListener('pointercancel', endOutside);
     window.addEventListener('blur', release);
     const releaseHidden = () => { if (document.hidden) release(); };
     document.addEventListener('visibilitychange', releaseHidden);
     return () => {
+      window.removeEventListener('pointerup', endOutside);
+      window.removeEventListener('pointercancel', endOutside);
       window.removeEventListener('blur', release);
       document.removeEventListener('visibilitychange', releaseHidden);
       release();
@@ -150,6 +162,7 @@ export function useRemoteInput(
     onPointerMove: move,
     onPointerDown: (event: PointerEvent<HTMLCanvasElement>) => mouse(event, true),
     onPointerUp: (event: PointerEvent<HTMLCanvasElement>) => mouse(event, false),
+    onPointerCancel: releasePointer,
     onLostPointerCapture: releasePointer,
     onContextMenu: (event: React.MouseEvent<HTMLCanvasElement>) => event.preventDefault(),
     onWheel: (event: WheelEvent<HTMLCanvasElement>) => {

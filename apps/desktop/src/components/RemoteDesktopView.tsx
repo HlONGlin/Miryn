@@ -64,15 +64,15 @@ export function RemoteDesktopView({ device, telemetry: initialTelemetry, viewOnl
   const remote = isNative && device.source !== 'local' && device.source !== 'sample';
   const unlock = useCallback(() => useMirynStore.setState({ keyboardLocked: false }), []);
   const handleInputError = useCallback((error: unknown) => {
-    notify(`远端输入未送达：${errorText(error)}`);
+    notify(`输入事件处理失败：${errorText(error)}`);
   }, [notify]);
   const input = useRemoteInput(device.id, remote && !inputBlocked, keyboardLocked && !inputBlocked, unlock, handleInputError);
-  const touch = useMobileDesktopInput(device.id, remote && !inputBlocked && (!isAndroid || foreground), touchMode);
+  const touch = useMobileDesktopInput(device.id, remote && !inputBlocked && (!isAndroid || foreground), touchMode, handleInputError);
   const canvas = useRef<HTMLCanvasElement>(null);
 
   useEffect(() => {
     if (prevRemoteLocked.current && !remoteLockedScreen && !opts.privacy && remote) {
-      notify('被控端已本地解锁，远程控制已就绪');
+      notify('被控端已解锁，画面已恢复');
     }
     prevRemoteLocked.current = remoteLockedScreen;
     if (remote && !inputBlocked && !remoteLockedScreen && !isAndroid) {
@@ -458,7 +458,7 @@ export function RemoteDesktopView({ device, telemetry: initialTelemetry, viewOnl
                 onPointerDown={(event) => event.pointerType === 'touch' ? touch.events.onPointerDown(event) : input.onPointerDown?.(event)}
                 onPointerMove={(event) => event.pointerType === 'touch' ? touch.events.onPointerMove(event) : input.onPointerMove?.(event)}
                 onPointerUp={(event) => event.pointerType === 'touch' ? touch.events.onPointerUp(event) : input.onPointerUp?.(event)}
-                onPointerCancel={touch.events.onPointerCancel}
+                onPointerCancel={(event) => event.pointerType === 'touch' ? touch.events.onPointerCancel() : input.onPointerCancel?.()}
                 onLostPointerCapture={(event) => event.pointerType === 'touch' ? touch.events.onLostPointerCapture(event) : input.onLostPointerCapture?.()} /> : (
               <div className="mock-editor" aria-hidden={opts.privacy} hidden={opts.privacy}>
                 <div className="mock-editor-bar mono">

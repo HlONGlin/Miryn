@@ -1,4 +1,5 @@
 use anyhow::Result;
+use miryn_media::input::InjectOutcome;
 use miryn_proto::InputEvent;
 
 use crate::{capture::DisplayRegion, config::CaptureConfig};
@@ -44,29 +45,28 @@ impl DesktopInput {
         }
     }
 
-    pub(crate) async fn inject(&mut self, event: &InputEvent) -> Result<()> {
+    pub(crate) async fn inject(&mut self, event: &InputEvent) -> Result<InjectOutcome> {
         if self.config.mock {
-            return Ok(());
+            return Ok(InjectOutcome::Injected);
         }
         #[cfg(target_os = "windows")]
         {
-            use miryn_media::input::InputInjector;
             if miryn_media::desktop_state::is_desktop_locked() {
-                return Ok(());
+                return Ok(InjectOutcome::SkippedLocked);
             }
             if self.display.output.is_some() {
                 if let InputEvent::MouseMove { x, y, normalized } = *event {
                     let (x, y) = self.display.pointer_position(x, y, normalized);
-                    return self.windows.move_cursor_to(x, y);
+                    return self.windows.move_cursor_to_checked(x, y);
                 }
             }
-            self.windows.inject(event)
+            self.windows.inject_checked(event)
         }
         #[cfg(target_os = "android")]
         {
             use miryn_proto::MouseButton;
             let (x, y) = self.pointer;
-            match event {
+            let res = match event {
                 InputEvent::MouseMove { x, y, normalized } => {
                     self.pointer = if *normalized {
                         ((*x).clamp(0, 65535), (*y).clamp(0, 65535))
@@ -104,17 +104,18 @@ impl DesktopInput {
                         "Home" | "MetaLeft" | "MetaRight" => 6,
                         "End" | "ContextMenu" => 7,
                         "Enter" => 8,
-                        _ => return Ok(()),
+                        _ => return Ok(InjectOutcome::Injected),
                     };
                     crate::android::input(action, x, y, 0)
                 }
                 _ => Ok(()),
-            }
+            };
+            res.map(|()| InjectOutcome::Injected)
         }
         #[cfg(target_os = "linux")]
         {
             match tokio::time::timeout(std::time::Duration::from_secs(2), self.x11(event)).await {
-                Ok(result) => result,
+                Ok(result) => result.map(|()| InjectOutcome::Injected),
                 Err(error) => {
                     self.child = None;
                     Err(error.into())

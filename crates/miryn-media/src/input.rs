@@ -2,6 +2,14 @@ use anyhow::Result;
 use miryn_proto::InputEvent;
 use std::sync::Mutex;
 
+/// Distinguishes an input event actually submitted to the OS input queue from
+/// one intentionally skipped because the interactive desktop was locked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InjectOutcome {
+    Injected,
+    SkippedLocked,
+}
+
 pub trait InputInjector: Send + Sync {
     fn inject(&self, event: &InputEvent) -> Result<()>;
 }
@@ -38,6 +46,19 @@ pub fn enable_dpi_awareness() {
     windows_input::enable_dpi_awareness();
 }
 
+/// Returns `true` when the current process holds an elevated administrator token
+/// on Windows (`TokenElevation != 0`). Always returns `false` on non-Windows.
+pub fn is_process_elevated() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows_input::is_process_elevated()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod windows_input {
     use super::*;
@@ -60,7 +81,54 @@ mod windows_input {
         fn SetProcessDpiAwarenessContext(value: isize) -> i32;
     }
 
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(
+            process_handle: *mut std::ffi::c_void,
+            desired_access: u32,
+            token_handle: *mut *mut std::ffi::c_void,
+        ) -> i32;
+        fn GetTokenInformation(
+            token_handle: *mut std::ffi::c_void,
+            token_information_class: u32,
+            token_information: *mut std::ffi::c_void,
+            token_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+    }
+
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_ELEVATION_CLASS: u32 = 20;
     const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
+
+    pub(super) fn is_process_elevated() -> bool {
+        let mut token: *mut std::ffi::c_void = std::ptr::null_mut();
+        let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+        if opened == 0 || token.is_null() {
+            return false;
+        }
+        let mut elevation: u32 = 0;
+        let mut returned: u32 = 0;
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TOKEN_ELEVATION_CLASS,
+                (&mut elevation as *mut u32).cast::<std::ffi::c_void>(),
+                std::mem::size_of::<u32>() as u32,
+                &mut returned,
+            )
+        };
+        unsafe {
+            CloseHandle(token);
+        }
+        ok != 0 && elevation != 0
+    }
 
     pub(super) fn enable_dpi_awareness() {
         let ok = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
@@ -76,52 +144,24 @@ mod windows_input {
 
     impl SendInputInjector {
         pub fn move_cursor_to(&self, x: i32, y: i32) -> Result<()> {
+            self.move_cursor_to_checked(x, y).map(|_| ())
+        }
+
+        pub fn move_cursor_to_checked(&self, x: i32, y: i32) -> Result<InjectOutcome> {
             if crate::desktop_state::is_desktop_locked() {
-                return Ok(());
+                return Ok(InjectOutcome::SkippedLocked);
             }
             let _guard = self
                 .serialized
                 .lock()
                 .map_err(|_| anyhow!("SendInput lock poisoned"))?;
-            move_cursor_locked(x, y)
+            move_cursor_locked(x, y)?;
+            Ok(InjectOutcome::Injected)
         }
-    }
 
-    fn move_cursor_locked(x: i32, y: i32) -> Result<()> {
-        let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
-        let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
-        let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
-        let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
-        if vw > 1 && vh > 1 {
-            let nx = normalize(x.saturating_sub(vx), vw);
-            let ny = normalize(y.saturating_sub(vy), vh);
-            let input = [mouse(
-                MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE,
-                nx,
-                ny,
-                0,
-            )];
-            let sent = unsafe { SendInput(&input, std::mem::size_of::<INPUT>() as i32) };
-            if sent == 1 && cursor_reached(x, y) {
-                return Ok(());
-            }
-        }
-        unsafe { SetCursorPos(x, y) }?;
-        Ok(())
-    }
-
-    fn cursor_reached(target_x: i32, target_y: i32) -> bool {
-        let mut actual = POINT::default();
-        if unsafe { GetCursorPos(&mut actual) }.is_err() {
-            return false;
-        }
-        (actual.x - target_x).abs() <= 2 && (actual.y - target_y).abs() <= 2
-    }
-
-    impl InputInjector for SendInputInjector {
-        fn inject(&self, event: &InputEvent) -> Result<()> {
+        pub fn inject_checked(&self, event: &InputEvent) -> Result<InjectOutcome> {
             if crate::desktop_state::is_desktop_locked() {
-                return Ok(());
+                return Ok(InjectOutcome::SkippedLocked);
             }
             let _guard = self
                 .serialized
@@ -141,7 +181,8 @@ mod windows_input {
                     } else {
                         (x, y)
                     };
-                    return move_cursor_locked(px, py);
+                    move_cursor_locked(px, py)?;
+                    return Ok(InjectOutcome::Injected);
                 }
                 InputEvent::MouseButton { button, pressed } => {
                     let (down, up, data) = match button {
@@ -206,7 +247,44 @@ mod windows_input {
                     inputs.len()
                 );
             }
-            Ok(())
+            Ok(InjectOutcome::Injected)
+        }
+    }
+
+    fn move_cursor_locked(x: i32, y: i32) -> Result<()> {
+        let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+        let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+        let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
+        let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
+        if vw > 1 && vh > 1 {
+            let nx = normalize(x.saturating_sub(vx), vw);
+            let ny = normalize(y.saturating_sub(vy), vh);
+            let input = [mouse(
+                MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE,
+                nx,
+                ny,
+                0,
+            )];
+            let sent = unsafe { SendInput(&input, std::mem::size_of::<INPUT>() as i32) };
+            if sent == 1 && cursor_reached(x, y) {
+                return Ok(());
+            }
+        }
+        unsafe { SetCursorPos(x, y) }?;
+        Ok(())
+    }
+
+    fn cursor_reached(target_x: i32, target_y: i32) -> bool {
+        let mut actual = POINT::default();
+        if unsafe { GetCursorPos(&mut actual) }.is_err() {
+            return false;
+        }
+        (actual.x - target_x).abs() <= 2 && (actual.y - target_y).abs() <= 2
+    }
+
+    impl InputInjector for SendInputInjector {
+        fn inject(&self, event: &InputEvent) -> Result<()> {
+            self.inject_checked(event).map(|_| ())
         }
     }
 

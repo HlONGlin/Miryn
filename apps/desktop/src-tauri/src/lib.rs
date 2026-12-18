@@ -204,6 +204,10 @@ pub fn run() {
             commands::remove_saved_device,
             commands::set_host_enabled,
             commands::set_lock_on_connect,
+            commands::get_host_input_diagnostics,
+            commands::reset_host_input_diagnostics,
+            #[cfg(windows)]
+            commands::restart_as_administrator,
             commands::get_remote_session_lock_status,
             commands::unlock_remote_session,
             commands::reject_remote_session,
