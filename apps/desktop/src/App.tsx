@@ -6,6 +6,7 @@ import { IncomingApprovalModal } from './components/IncomingApprovalModal';
 import { RemoteSessionLockModal } from './components/RemoteSessionLockModal';
 import { CommandPalette } from './components/CommandPalette';
 import { DevicesView } from './components/DevicesView';
+import { DesktopWindowShell } from './components/DesktopWindowShell';
 import { Header } from './components/Header';
 import { MobileHeader, MobileHostView, MobileNavigation, MobileQuickView } from './components/MobileHome';
 import { NetworkDrawer } from './components/NetworkDrawer';
@@ -24,7 +25,7 @@ export default function App() {
   const params = new URLSearchParams(window.location.search);
   const isPip = params.get('pip') === '1';
   const pipDeviceId = params.get('deviceId') ?? '';
-  const { theme, chrome, activeView, activeSession, telemetry, lockState, retryDesktop, sessionPending, bridgePrompt, openBridge } = useMirynStore();
+  const { theme, chrome } = useMirynStore();
 
   useLayoutEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -36,9 +37,16 @@ export default function App() {
     }
   }, [theme, chrome]);
 
+  if (params.get('desktopWindow') === '1' && isNative && !isAndroid) return <DesktopWindowShell />;
   if (isPip) {
     return <PipDesktopView deviceId={pipDeviceId} />;
   }
+  return <MainWindow />;
+}
+
+function MainWindow() {
+  const { activeView, activeSession, telemetry, lockState, retryDesktop, sessionPending, bridgePrompt,
+    openBridge, desktopPoppedOut, navigate, disconnect } = useMirynStore();
 
   useEffect(() => {
     const { bootstrap, refresh } = useMirynStore.getState();
@@ -107,9 +115,12 @@ export default function App() {
     if (!isNative) return;
     let active = true;
     let dispose: (() => void) | undefined;
+    const closed = !isAndroid && bridge.desktopWindowClosed(id => {
+      if (active) useMirynStore.getState().desktopWindowClosed(id);
+    }).catch(error => { if (active) useMirynStore.getState().notify(errorText(error)); });
     const inputErrors = bridge.desktopInputError(({ sessionId, value }) => {
       const store = useMirynStore.getState();
-      if (active && store.activeSession?.sessionId === sessionId) store.notify(value);
+      if (active && !store.desktopPoppedOut && store.activeSession?.sessionId === sessionId) store.notify(value);
     }).catch(error => { if (active) useMirynStore.getState().notify(errorText(error)); });
     void bridge.desktopEnded(({ sessionId, value }) => {
       if (active) useMirynStore.getState().desktopEnded(sessionId, `桌面连接已结束 · ${value}`);
@@ -121,6 +132,7 @@ export default function App() {
       active = false;
       dispose?.();
       void inputErrors.then(stop => stop?.());
+      if (closed) void closed.then(stop => stop?.());
     };
   }, []);
 
@@ -131,6 +143,13 @@ export default function App() {
         {isAndroid ? <MobileHeader /> : <Header />}
         {isAndroid && activeView === 'quick' && <MobileQuickView />}
         {isAndroid && activeView === 'host' && <MobileHostView />}
+        {desktopPoppedOut && activeSession?.type === 'desktop' && !lockState.locked &&
+          <div role="status" className="desktop-popout-banner">
+            <Monitor size={16} />
+            <span>正在独立窗口控制 {activeSession.device.name}</span>
+            <button className="btn btn-primary" onClick={() => navigate('desktop')}>切换到远控窗口</button>
+            <button className="btn" disabled={sessionPending} onClick={() => void disconnect()}>断开</button>
+          </div>}
         {retryDesktop && !sessionPending && !activeSession && !lockState.locked && !bridgePrompt &&
           <div role="status" className="cmd-head">
             <span>与 {retryDesktop.device?.name} 的桌面连接已断开</span>
@@ -140,7 +159,7 @@ export default function App() {
         {activeView === 'devices' && <DevicesView />}
         {activeView === 'nodes' && <NodesDeployView />}
         {activeView === 'settings' && <SettingsView />}
-        {!lockState.locked && activeSession?.type === 'desktop' && activeView === 'desktop' && telemetry &&
+        {!desktopPoppedOut && !lockState.locked && activeSession?.type === 'desktop' && activeView === 'desktop' && telemetry &&
           <RemoteDesktopView key={activeSession.sessionId} device={activeSession.device} telemetry={telemetry} viewOnly={!!activeSession.viewOnly} />}
         {activeSession?.type === 'ssh' && <Suspense>
           <SshTerminalView session={activeSession} visible={activeView === 'ssh'} />

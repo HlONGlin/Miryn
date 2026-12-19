@@ -17,10 +17,10 @@ const APPROVAL_TIMEOUT: Duration = Duration::from_secs(45);
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApprovalRequest {
-    request_id: String,
-    caller_device_id: String,
-    caller_name: String,
-    route_label: String,
+    pub request_id: String,
+    pub caller_device_id: String,
+    pub caller_name: String,
+    pub route_label: String,
 }
 
 struct PendingApproval {

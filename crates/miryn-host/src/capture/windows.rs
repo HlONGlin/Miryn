@@ -1,3 +1,6 @@
+mod cursor;
+mod gdi;
+
 use std::{
     sync::{mpsc as control, Arc},
     thread,
@@ -7,11 +10,14 @@ use std::{
 use anyhow::{ensure, Result};
 use miryn_media::{
     capture::windows_dxgi::{BgraFrame, DxgiCapturer},
-    desktop_state::is_desktop_locked,
+    desktop_state::{
+        is_desktop_locked, is_input_desktop_accessible, ScopedInputDesktop, ThreadDesktopTracker,
+    },
     mf_h264::{AccessUnit, MfH264Encoder},
-    ScreenCapturer,
 };
 use tokio::sync::{mpsc, oneshot, watch};
+
+use crate::protocol::CursorShape;
 
 use super::{
     encode_jpeg, fit_dimensions, CaptureVideo, CapturedFrame, FramePixels, JpegScratch, PixelSource,
@@ -19,8 +25,10 @@ use super::{
 
 const KEEPALIVE: Duration = Duration::from_millis(500);
 const REOPEN_DELAY: Duration = Duration::from_millis(250);
-const PENDING_PLACEHOLDER_DELAY: Duration = Duration::from_millis(600);
+const GDI_FALLBACK_DELAY: Duration = Duration::from_millis(250);
+const PENDING_PLACEHOLDER_DELAY: Duration = Duration::from_millis(1500);
 const FAILURES_BEFORE_RESCAN: u8 = 3;
+const IDLE_PROBE: Duration = Duration::from_secs(3);
 
 #[link(name = "winmm")]
 extern "system" {
@@ -49,9 +57,11 @@ impl Drop for HighResTimer {
 
 pub(super) struct NativeCapture {
     dimensions: (u32, u32),
+    allow_secure_desktop: bool,
     control: control::Sender<Option<CaptureSource>>,
     raw: watch::Receiver<CaptureState>,
     display_failures: watch::Receiver<Option<String>>,
+    cursor: watch::Receiver<Option<CursorShape>>,
     encoder: mpsc::Sender<Request>,
     polling: Option<(u64, u32)>,
     output: Option<String>,
@@ -60,6 +70,8 @@ pub(super) struct NativeCapture {
     in_placeholder: bool,
     last_placeholder: Option<Instant>,
     pending_since: Option<Instant>,
+    placeholder_since: Option<Instant>,
+    retry_compat_at: Option<Instant>,
 }
 
 struct CaptureSource {
@@ -94,23 +106,24 @@ struct Request {
     reply: oneshot::Sender<Result<Option<CapturedFrame>>>,
 }
 
+fn capture_blocked(allow_secure_desktop: bool) -> bool {
+    if allow_secure_desktop {
+        !is_input_desktop_accessible()
+    } else {
+        is_desktop_locked()
+    }
+}
+
 impl NativeCapture {
-    pub(super) fn new(lock_tx: Arc<watch::Sender<bool>>) -> Result<Self> {
-        let initial_locked = is_desktop_locked();
+    pub(super) fn new(lock_tx: Arc<watch::Sender<bool>>, allow_secure_desktop: bool) -> Result<Self> {
+        let initial_locked = capture_blocked(allow_secure_desktop);
         update_lock_watch(&lock_tx, initial_locked);
-        let initial = (!initial_locked)
-            .then(|| DxgiCapturer::new().ok())
-            .flatten();
-        let dimensions = initial
-            .as_ref()
-            .map(ScreenCapturer::dimensions)
-            .or_else(|| {
-                DxgiCapturer::enumerate_displays()
-                    .ok()?
-                    .into_iter()
-                    .find(|d| d.primary)
-                    .map(|d| (d.width, d.height))
-            })
+        // Create all duplication objects on the capture worker. A stuck GPU
+        // driver must not prevent the independent JPEG path from starting.
+        let dimensions = DxgiCapturer::enumerate_displays()
+            .ok()
+            .and_then(|list| list.into_iter().find(|d| d.primary))
+            .map(|d| (d.width, d.height))
             .unwrap_or((1920, 1080));
         let (control, commands) = control::channel();
         let initial_state = if initial_locked {
@@ -120,10 +133,13 @@ impl NativeCapture {
         };
         let (latest, raw) = watch::channel(initial_state);
         let (failed, display_failures) = watch::channel(None);
+        let (cursor_tx, cursor) = watch::channel(None);
         let (encoder, mut requests) = mpsc::channel::<Request>(1);
         thread::Builder::new()
             .name("miryn-dxgi".into())
-            .spawn(move || capture_loop(initial, commands, latest, lock_tx, failed))?;
+            .spawn(move || {
+                capture_loop(commands, latest, lock_tx, failed, cursor_tx, allow_secure_desktop)
+            })?;
         thread::Builder::new()
             .name("miryn-encode".into())
             .spawn(move || {
@@ -135,9 +151,11 @@ impl NativeCapture {
             })?;
         Ok(Self {
             dimensions,
+            allow_secure_desktop,
             control,
             raw,
             display_failures,
+            cursor,
             encoder,
             polling: None,
             output: None,
@@ -146,6 +164,8 @@ impl NativeCapture {
             in_placeholder: false,
             last_placeholder: None,
             pending_since: None,
+            placeholder_since: None,
+            retry_compat_at: None,
         })
     }
 
@@ -157,9 +177,15 @@ impl NativeCapture {
         self.display_failures.clone()
     }
 
+    pub(super) fn cursor_state(&self) -> watch::Receiver<Option<CursorShape>> {
+        self.cursor.clone()
+    }
+
     pub(super) fn select(&mut self, output: Option<String>, resolution: Option<(u32, u32)>) {
         if output != self.output || output.is_some() && resolution != self.resolution {
             self.source = self.source.wrapping_add(1);
+            self.placeholder_since = None;
+            self.retry_compat_at = None;
             self.pending_since = None;
         }
         self.output = output;
@@ -181,6 +207,7 @@ impl NativeCapture {
     ) -> Option<CapturedFrame> {
         let entered = !self.in_placeholder;
         self.in_placeholder = true;
+        self.placeholder_since.get_or_insert_with(Instant::now);
         let due = entered
             || force
             || self
@@ -209,6 +236,34 @@ impl NativeCapture {
         mut video: CaptureVideo,
     ) -> Result<Option<CapturedFrame>> {
         let fps = video.target_fps.clamp(1, 120);
+        let low_rate_jpeg = !video.prefer_h264 && fps <= 15;
+        let stalled = self.placeholder_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(2));
+        let allow_secure = self.allow_secure_desktop;
+        if (low_rate_jpeg || stalled)
+            && self.retry_compat_at.is_none_or(|t| Instant::now() >= t)
+            && !capture_blocked(allow_secure)
+        {
+            let output = self.output.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                compatibility_image(output.as_deref(), bounds, sharp, video.viewport, allow_secure)
+            }).await?;
+            match result {
+                Ok(frame) if !capture_blocked(allow_secure) => {
+                    // Invalidate cached DXGI surfaces so returning to H.264
+                    // always starts with a newly acquired image and an IDR.
+                    self.pause();
+                    self.in_placeholder = true;
+                    self.placeholder_since = None;
+                    self.retry_compat_at = None;
+                    return Ok(Some(frame));
+                }
+                Ok(_) => return Ok(self.emit_placeholder(bounds, true)),
+                Err(error) => {
+                    tracing::debug!(%error, "independent desktop snapshot unavailable");
+                    self.retry_compat_at = Some(Instant::now() + Duration::from_secs(2));
+                }
+            }
+        }
         if self.polling != Some((self.source, fps)) {
             self.control
                 .send(Some(CaptureSource {
@@ -226,6 +281,7 @@ impl NativeCapture {
         let state = self.raw.borrow_and_update().clone();
         match state {
             CaptureState::Frame(raw) if raw.generation == self.source => {
+                self.placeholder_since = None;
                 self.pending_since = None;
                 self.dimensions = (raw.surface.width, raw.surface.height);
                 let recovered = std::mem::replace(&mut self.in_placeholder, false);
@@ -267,22 +323,115 @@ impl NativeCapture {
     }
 }
 
+fn physical_size(source: (u32, u32), bounds: (u32, u32), viewport: Option<(u32, u32)>,
+                 relay: bool, sharp: bool, scale: u16) -> (u32, u32) {
+    let Some((vw, vh)) = viewport else { return fit_dimensions(source, bounds); };
+    // Keep the physical aspect ratio. A tall display uses the same pixel budget.
+    let (long, short) = match (relay, sharp, scale) {
+        (false, _, _) => (8192, 8192),
+        (true, true, 70..) => (2560, 1440),
+        (true, true, _) | (true, false, 70..) => (1920, 1080),
+        _ => (1600, 900),
+    };
+    let (w, h) = if source.0 >= source.1 { (long, short) } else { (short, long) };
+    let limit = (bounds.0.min(w).min(vw), bounds.1.min(h).min(vh));
+    let (width, height) = fit_dimensions(source, limit);
+    (width.max(2) & !1, height.max(2) & !1)
+}
+
+fn compatibility_image(
+    output: Option<&str>,
+    bounds: (u32, u32),
+    sharp: bool,
+    viewport: Option<(u32, u32)>,
+    allow_secure_desktop: bool,
+) -> Result<CapturedFrame> {
+    ensure!(!capture_blocked(allow_secure_desktop), "desktop locked");
+    let _desktop = if allow_secure_desktop {
+        Some(ScopedInputDesktop::enter()?)
+    } else {
+        None
+    };
+    // No ES_CONTINUOUS on pool threads. Reset the idle timer only for this sample.
+    use windows_sys::Win32::System::Power::{
+        SetThreadExecutionState, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
+    };
+    unsafe { SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED) };
+    let start = Instant::now();
+    let raw = gdi::snapshot(output, &mut Vec::new())?;
+    ensure!(!capture_blocked(allow_secure_desktop), "desktop locked during capture");
+    let capture_ms = start.elapsed().as_secs_f32() * 1000.0;
+    let cap = if sharp { (1600, 900) } else { (1280, 720) };
+    let cap = if raw.width < raw.height { (cap.1, cap.0) } else { cap };
+    let size = physical_size((raw.width, raw.height),
+        (bounds.0.min(cap.0), bounds.1.min(cap.1)), viewport, false, sharp, 100);
+    let mut scaled = Vec::new();
+    let (data, stride) = surface(&raw, size, &mut scaled);
+    encode_jpeg(
+        PixelSource {
+            width: size.0,
+            height: size.1,
+            stride,
+            data,
+            bgra: true,
+        },
+        size,
+        sharp,
+        capture_ms,
+        &mut JpegScratch::default(),
+    )
+}
+
+fn blank(surface: &BgraFrame) -> bool {
+    surface.pixels.chunks_exact(4).all(|p| p[..3] == [0; 3])
+}
+
+// DXGI and GDI can use different alpha values for identical visible pixels.
+fn same_desktop(left: &BgraFrame, right: &BgraFrame) -> bool {
+    (left.width, left.height, left.stride) == (right.width, right.height, right.stride)
+        && left.pixels.chunks_exact(4).zip(right.pixels.chunks_exact(4))
+            .all(|(a, b)| a[..3] == b[..3])
+}
+
+// Once DXGI has delivered a frame, a timeout normally means a static desktop.
+fn needs_gdi(
+    frame: &Result<Option<BgraFrame>>,
+    waiting_since: Option<Instant>,
+    fallback: bool,
+) -> bool {
+    match frame {
+        Ok(Some(_)) => false,
+        Err(_) => true,
+        Ok(None) => fallback || waiting_since.is_some_and(|t| t.elapsed() >= GDI_FALLBACK_DELAY),
+    }
+}
+
 fn capture_loop(
-    initial: Option<DxgiCapturer>,
     control: control::Receiver<Option<CaptureSource>>,
     latest: watch::Sender<CaptureState>,
     lock_tx: Arc<watch::Sender<bool>>,
     failed: watch::Sender<Option<String>>,
+    cursor_tx: watch::Sender<Option<CursorShape>>,
+    allow_secure_desktop: bool,
 ) {
     let _high_res_timer = HighResTimer::enable();
+    let mut desktop_tracker = ThreadDesktopTracker::default();
+    let mut cursor_tracker = cursor::WindowsCursorTracker::new();
     let mut source = None::<CaptureSource>;
     let mut opened_generation = 0;
-    let mut capture = initial;
+    let mut capture = None::<DxgiCapturer>;
     let mut next_poll = Instant::now();
     let mut sequence = 0u64;
     let mut consecutive_failures = 0;
     let mut pixels = Vec::new();
     let mut retired = Vec::with_capacity(2);
+    let mut waiting_since = Some(Instant::now());
+    let mut wake_at = Instant::now();
+    let mut fallback = false;
+    let mut retry_dxgi = Instant::now();
+    let mut last_size = None;
+    let mut probe_at = Instant::now() + IDLE_PROBE;
+    let mut black_probe_at = Instant::now();
     loop {
         let command = if source.is_some() {
             let remaining = next_poll.saturating_duration_since(Instant::now());
@@ -304,7 +453,7 @@ fn capture_loop(
             match control.recv_timeout(REOPEN_DELAY) {
                 Ok(command) => Some(command),
                 Err(control::RecvTimeoutError::Timeout) => {
-                    update_lock_watch(&lock_tx, is_desktop_locked());
+                    update_lock_watch(&lock_tx, capture_blocked(allow_secure_desktop));
                     continue;
                 }
                 Err(control::RecvTimeoutError::Disconnected) => break,
@@ -316,7 +465,11 @@ fn capture_loop(
                 .is_none_or(|source| source.generation != opened_generation)
             {
                 capture = None;
-                let locked = is_desktop_locked();
+                waiting_since = Some(Instant::now());
+                fallback = false;
+                last_size = None;
+                wake_at = Instant::now();
+                let locked = capture_blocked(allow_secure_desktop);
                 update_lock_watch(&lock_tx, locked);
                 let next_state = if locked {
                     CaptureState::Locked
@@ -334,8 +487,42 @@ fn capture_loop(
         let Some(source) = &source else {
             continue;
         };
-        if is_desktop_locked() {
+        if allow_secure_desktop {
+            match desktop_tracker.sync_to_input_desktop(false) {
+                Ok(true) => {
+                    tracing::info!(
+                        desktop = desktop_tracker.current_name().unwrap_or("unknown"),
+                        "switched Windows capture thread to active input desktop"
+                    );
+                    capture = None;
+                    waiting_since = Some(Instant::now());
+                    fallback = false;
+                    retry_dxgi = Instant::now();
+                    last_size = None;
+                    cursor_tracker.reset();
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::debug!(%error, "waiting for interactive Windows input desktop");
+                    capture = None;
+                    waiting_since = Some(Instant::now());
+                    fallback = false;
+                    last_size = None;
+                    wake_at = Instant::now();
+                    update_lock_watch(&lock_tx, true);
+                    retire_state(&mut retired, latest.send_replace(CaptureState::Locked));
+                    consecutive_failures = 0;
+                    failed.send_if_modified(|output| output.take().is_some());
+                    next_poll = Instant::now() + REOPEN_DELAY;
+                    continue;
+                }
+            }
+        } else if is_desktop_locked() {
             capture = None;
+            waiting_since = Some(Instant::now());
+            fallback = false;
+            last_size = None;
+            wake_at = Instant::now();
             update_lock_watch(&lock_tx, true);
             retire_state(&mut retired, latest.send_replace(CaptureState::Locked));
             consecutive_failures = 0;
@@ -344,6 +531,17 @@ fn capture_loop(
             continue;
         }
         update_lock_watch(&lock_tx, false);
+        if let Some(shape) = cursor_tracker.poll() {
+            let _ = cursor_tx.send_replace(Some(shape));
+        }
+        if Instant::now() >= wake_at {
+            use windows_sys::Win32::System::Power::{
+                SetThreadExecutionState, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
+            };
+            // Reset idle timers only during active, unlocked capture.
+            unsafe { SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED) };
+            wake_at = Instant::now() + Duration::from_secs(15);
+        }
         if pixels.capacity() == 0 {
             if let Some(index) = retired
                 .iter()
@@ -356,7 +554,10 @@ fn capture_loop(
         }
         let started = Instant::now();
         let wait_ms = (1000 / source.fps.max(1)).clamp(4, 16);
-        let frame = (|| {
+        let mut frame = (|| {
+            if fallback && started < retry_dxgi {
+                return Ok(None);
+            }
             if capture.is_none() {
                 capture = Some(match &source.output {
                     Some(output) => DxgiCapturer::for_output(output)?,
@@ -369,14 +570,80 @@ fn capture_loop(
                 .expect("DXGI capture initialized")
                 .capture_changed_bgra_reusing(wait_ms, &mut pixels)
         })();
+        // A display power cycle can leave a valid duplication object returning
+        // only timeouts, or a solid black image. Verify it against the same
+        // unlocked output before replacing the cached surface.
+        let idle = matches!(frame, Ok(None)) && !fallback && waiting_since.is_none()
+            && started >= probe_at;
+        let black = started >= black_probe_at && matches!(&frame, Ok(Some(surface)) if blank(surface));
+        if (idle || black) && !capture_blocked(allow_secure_desktop) {
+            black_probe_at = started + Duration::from_secs(1);
+            probe_at = started + IDLE_PROBE;
+            if let Ok(probe) = gdi::snapshot(source.output.as_deref(), &mut pixels) {
+                let changed = if black {
+                    !blank(&probe)
+                } else {
+                    matches!(&*latest.borrow(), CaptureState::Frame(last)
+                        if !same_desktop(&last.surface, &probe))
+                };
+                if capture_blocked(allow_secure_desktop) {
+                    frame = Err(anyhow::anyhow!("desktop changed during verification"));
+                } else if changed {
+                    capture = None;
+                    retry_dxgi = started + Duration::from_secs(1);
+                    frame = Ok(Some(probe));
+                } else {
+                    pixels = probe.pixels;
+                }
+            }
+        }
+        let mut refresh_display = false;
+        if matches!(frame, Ok(Some(_))) && capture.is_none() {
+            refresh_display = !fallback;
+            fallback = true;
+        } else if matches!(frame, Ok(Some(_))) {
+            probe_at = started + IDLE_PROBE;
+            waiting_since = None;
+            if fallback {
+                tracing::info!("DXGI desktop capture recovered");
+                refresh_display = true;
+                fallback = false;
+            }
+        } else if needs_gdi(&frame, waiting_since, fallback) {
+            if frame.is_err() {
+                capture = None;
+                waiting_since = Some(started);
+                retry_dxgi = started + Duration::from_secs(1);
+            }
+            if !capture_blocked(allow_secure_desktop) {
+                frame = gdi::snapshot(source.output.as_deref(), &mut pixels).map(Some);
+                if frame.is_ok() && !capture_blocked(allow_secure_desktop) {
+                    if !fallback {
+                        tracing::info!("using GDI while waiting for DXGI desktop capture");
+                        refresh_display = true;
+                        fallback = true;
+                    }
+                } else if frame.is_ok() {
+                    frame = Err(anyhow::anyhow!("desktop locked during GDI capture"));
+                }
+            } else {
+                frame = Err(anyhow::anyhow!("desktop locked before GDI capture"));
+            }
+        }
         if frame.is_ok() {
             consecutive_failures = 0;
-            failed.send_if_modified(|output| output.take().is_some());
         }
         match frame {
             Ok(Some(surface)) => {
+                let size = (surface.width, surface.height);
+                if last_size.replace(size) != Some(size) || refresh_display {
+                    if let Some(output) = &source.output {
+                        failed.send_replace(Some(output.clone()));
+                    }
+                }
                 sequence = sequence.wrapping_add(1);
-                let interval = Duration::from_secs_f64(1.0 / f64::from(source.fps));
+                let fps = if fallback { source.fps.min(10) } else { source.fps };
+                let interval = Duration::from_secs_f64(1.0 / f64::from(fps));
                 next_poll = started + interval;
                 // Only the latest raw surface waits for encoding. The encoder owns its
                 // current surface independently, and encoded frames remain ordered.
@@ -394,9 +661,10 @@ fn capture_loop(
                 next_poll = Instant::now();
             }
             Err(error) => {
-                tracing::trace!(%error, "DXGI capture waiting for an available desktop");
+                last_size = None;
+                tracing::trace!(%error, "waiting for an available desktop");
                 capture = None;
-                let locked = is_desktop_locked();
+                let locked = capture_blocked(allow_secure_desktop);
                 update_lock_watch(&lock_tx, locked);
                 if locked {
                     retire_state(&mut retired, latest.send_replace(CaptureState::Locked));
@@ -497,7 +765,8 @@ impl EncodeWorker {
         let raw = &request.raw.surface;
         let (width, height) = request
             .resolution
-            .unwrap_or_else(|| fit_dimensions((raw.width, raw.height), request.bounds));
+            .unwrap_or_else(|| physical_size((raw.width, raw.height), request.bounds,
+                request.video.viewport, request.video.relay, request.sharp, request.video.bitrate_scale_pct));
         let bitrate_bps = target_h264_bitrate_bps(
             width,
             height,
@@ -648,17 +917,17 @@ fn scale_bgra_bilinear(
     let max_x = src_w.saturating_sub(1) as usize;
     let max_y = src_h.saturating_sub(1) as usize;
     let x_step = if dst_w > 1 {
-        ((u64::from(max_x as u32) << 8) / u64::from(dst_w - 1)) as usize
+        ((u64::from(max_x as u32) << 24) / u64::from(dst_w - 1)) as usize
     } else {
         0
     };
     let y_step = if dst_h > 1 {
-        ((u64::from(max_y as u32) << 8) / u64::from(dst_h - 1)) as usize
+        ((u64::from(max_y as u32) << 24) / u64::from(dst_h - 1)) as usize
     } else {
         0
     };
     for y in 0..dst_h as usize {
-        let sy_fp = y * y_step;
+        let sy_fp = (y * y_step + 32768) >> 16;
         let y0 = (sy_fp >> 8).min(max_y);
         let y1 = (y0 + 1).min(max_y);
         let wy1 = sy_fp & 0xff;
@@ -667,7 +936,7 @@ fn scale_bgra_bilinear(
         let row1 = y1 * src_stride;
         let dst_row = y * dst_w as usize * 4;
         for x in 0..dst_w as usize {
-            let sx_fp = x * x_step;
+            let sx_fp = (x * x_step + 32768) >> 16;
             let x0 = (sx_fp >> 8).min(max_x);
             let x1 = (x0 + 1).min(max_x);
             let wx1 = sx_fp & 0xff;
@@ -709,14 +978,12 @@ fn jpeg(
             pixels: FramePixels::Jpeg(scratch.jpeg.clone()),
         });
     }
-    let source = PixelSource {
-        width: frame.width,
-        height: frame.height,
-        stride: frame.stride,
-        data: &frame.pixels,
-        bgra: true,
-    };
-    let encoded = encode_jpeg(source, (width, height), sharp, capture_ms, scratch)?;
+    let mut scaled = std::mem::take(&mut scratch.scaled);
+    let (data, stride) = surface(frame, (width, height), &mut scaled);
+    let source = PixelSource { width, height, stride, data, bgra: true };
+    let result = encode_jpeg(source, (width, height), sharp, capture_ms, scratch);
+    scratch.scaled = scaled;
+    let encoded = result?;
     *ready = true;
     Ok(encoded)
 }
@@ -725,10 +992,60 @@ fn jpeg(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    #[ignore = "reads the unlocked desktop in memory without sending input"]
+    async fn black_keepalives_recover_on_an_independent_worker() -> Result<()> {
+        let (lock_tx, _) = watch::channel(false);
+        let mut capture = NativeCapture::new(Arc::new(lock_tx), false)?;
+        let bounds = (1600, 900);
+        capture.emit_placeholder(bounds, true);
+        capture.placeholder_since = Some(Instant::now() - Duration::from_secs(4));
+        capture.emit_placeholder(bounds, true);
+        let video = CaptureVideo {
+            viewport: None, target_fps: 30, prefer_h264: true, relay: true, force_keyframe: false, bitrate_scale_pct: 75,
+        };
+        let frame = capture.next(true, bounds, video).await?.expect("fresh image");
+        assert!(capture.polling.is_none());
+        assert!(frame.width <= 1600 && frame.height <= 900);
+        let FramePixels::Jpeg(data) = frame.pixels else { anyhow::bail!("no JPEG"); };
+        let rgb = image::load_from_memory(&data)?.into_rgb8();
+        assert!(rgb.as_raw().iter().any(|v| *v > 8));
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_probe_compares_color_and_geometry_but_ignores_alpha() {
+        let a = BgraFrame { width: 1, height: 1, stride: 4, pixels: vec![0, 0, 0, 255] };
+        let mut b = BgraFrame { width: 1, height: 1, stride: 4, pixels: vec![0; 4] };
+        assert!(blank(&a) && blank(&b) && same_desktop(&a, &b));
+        b.pixels[1] = 1;
+        assert!(!blank(&b) && !same_desktop(&a, &b));
+        b.pixels[1] = 0;
+        b.width = 2;
+        assert!(!same_desktop(&a, &b));
+    }
+
+    #[test]
+    fn fallback_handles_first_frame_timeout_errors_and_recovery() {
+        let expired = Some(Instant::now() - PENDING_PLACEHOLDER_DELAY);
+        assert!(!needs_gdi(&Ok(None), Some(Instant::now()), false));
+        assert!(needs_gdi(&Ok(None), expired, false));
+        assert!(needs_gdi(&Err(anyhow::anyhow!("lost output")), None, false));
+        assert!(needs_gdi(&Ok(None), None, true));
+        let recovered = BgraFrame {
+            width: 1,
+            height: 1,
+            stride: 4,
+            pixels: vec![255; 4],
+        };
+        assert!(!needs_gdi(&Ok(Some(recovered)), expired, true));
+        assert!(!needs_gdi(&Ok(None), None, false));
+    }
+
     #[test]
     fn placeholder_emits_on_enter_suppresses_within_keepalive_and_honors_force() -> Result<()> {
         let (lock_tx, _lock_rx) = watch::channel(false);
-        let mut capture = NativeCapture::new(Arc::new(lock_tx))?;
+        let mut capture = NativeCapture::new(Arc::new(lock_tx), false)?;
         let first = capture
             .emit_placeholder((1280, 720), false)
             .expect("first lock transition must emit a black frame immediately");
@@ -752,6 +1069,25 @@ mod tests {
         assert!(sharp > normal);
         assert!(congested < normal);
         assert!(congested >= 800_000);
+    }
+
+    #[test]
+    fn viewport_preserves_aspect_and_never_upscales() {
+        let fit = |src, view, scale| physical_size(src, (3840, 2160), Some(view), true, true, scale);
+        assert_eq!(fit((2560, 1440), (2560, 1440), 75), (2560, 1440));
+        assert_eq!(fit((2560, 1440), (1600, 1000), 75), (1600, 900));
+        assert_eq!(fit((1080, 1920), (1440, 2160), 75), (1080, 1920));
+        assert_eq!(fit((3840, 2160), (3840, 2160), 30), (1920, 1080));
+        assert_eq!(fit((1280, 720), (1920, 1080), 100), (1280, 720));
+    }
+
+    #[test]
+    fn scaler_keeps_last_column_on_1440p_desktop() {
+        let mut src = vec![0; 2560 * 4];
+        src[2559 * 4] = 255;
+        let mut dst = Vec::new();
+        scale_bgra_bilinear(&src, 2560, 1, 2560 * 4, 1920, 1, &mut dst);
+        assert_eq!(dst[1919 * 4], 255);
     }
 
     #[test]

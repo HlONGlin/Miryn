@@ -26,6 +26,7 @@ export function useRemoteInput(
   locked: boolean,
   unlock: () => void,
   onError?: (error: unknown) => void,
+  onBeforePaste?: () => Promise<void>,
 ) {
   const pending = useRef<DesktopInput>();
   const moving = useRef(false);
@@ -34,10 +35,26 @@ export function useRemoteInput(
   const pressed = useRef(new Set<MouseButton>());
   const uncaptured = useRef(new Set<number>());
   const lastErrorAt = useRef(0);
+  const positioningFailed = useRef(false);
+  const skippedPresses = useRef(new Set<MouseButton>());
+  const beforePasteRef = useRef(onBeforePaste);
+  beforePasteRef.current = onBeforePaste;
 
   function send(event: DesktopInput) {
-    const result = writes.current.then(() => bridge.desktopInput(event, deviceId));
+    const result = writes.current.then(async () => {
+      if ('MouseButton' in event) {
+        const { button, pressed: down } = event.MouseButton;
+        if (down && positioningFailed.current) {
+          skippedPresses.current.add(button);
+          return;
+        }
+        if (!down && skippedPresses.current.delete(button)) return;
+      }
+      await bridge.desktopInput(event, deviceId);
+      if ('MouseMove' in event) positioningFailed.current = false;
+    });
     writes.current = result.catch((error) => {
+      if ('MouseMove' in event) positioningFailed.current = true;
       if (onError) {
         const now = Date.now();
         if (now - lastErrorAt.current >= 3000) {
@@ -96,6 +113,17 @@ export function useRemoteInput(
     event.preventDefault();
     if (down) keys.current.add(event.code);
     else if (!keys.current.delete(event.code)) return;
+    if (down && event.code === 'KeyV' && event.ctrlKey && !event.altKey && !event.metaKey) {
+      const syncPaste = beforePasteRef.current;
+      if (syncPaste) {
+        writes.current = writes.current.then(() =>
+          Promise.race([
+            syncPaste().catch(() => {}),
+            new Promise<void>((resolve) => window.setTimeout(resolve, 250)),
+          ]),
+        );
+      }
+    }
     void send({ Key: { code: event.code, pressed: down, ctrl: event.ctrlKey, alt: event.altKey, shift: event.shiftKey, meta: event.metaKey } });
   }
 

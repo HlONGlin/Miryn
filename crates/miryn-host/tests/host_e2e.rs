@@ -18,7 +18,7 @@ use miryn_host::{
     file::{download_remote_file, list_remote_files, send_file, send_file_from_path, FileReceipt},
     protocol::{
         AudioPacket, ClientDesktopMsg, DesktopFrame, DesktopOptions, FramePixels, HostDesktopMsg,
-        QuicIo, TunnelOpenRequest, TunnelOpenResponse, STREAM_TAG_AUDIO, STREAM_TAG_DESKTOP,
+        QuicIo, TunnelOpenRequest, TunnelOpenResponse, RELAY_FEEDBACK_V1, STREAM_TAG_AUDIO, STREAM_TAG_DESKTOP,
         STREAM_TAG_FILE, STREAM_TAG_FILE_DOWNLOAD, STREAM_TAG_FILE_LIST, STREAM_TAG_MIC,
         STREAM_TAG_SSH, STREAM_TAG_TUNNEL,
     },
@@ -218,10 +218,218 @@ impl Fixture {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relay_stalled_receiver_releases_desktop_for_reconnect() -> Result<()> {
+    let fixture = Fixture::launch(Route::Relay).await?;
+    let conn = fixture.bridge(BridgeMode::ServerRelay, password(KEY)).await?;
+    let (mut send, mut recv) = conn.open_stream(STREAM_TAG_DESKTOP, 10).await?;
+    write_frame(&mut send, &ClientDesktopMsg::Start { sharp_444: false, vdd: false }).await?;
+    write_frame(&mut send, &ClientDesktopMsg::Ping { seq: RELAY_FEEDBACK_V1, sent_ms: 0 }).await?;
+    let start = Instant::now();
+    timeout(Duration::from_secs(15), async {
+        let mut negotiated = false;
+        let mut frames = 0;
+        loop {
+            match read_frame::<_, HostDesktopMsg>(&mut recv).await {
+                Ok(HostDesktopMsg::Status(_)) => negotiated = true,
+                Ok(HostDesktopMsg::Frame(_)) => frames += 1,
+                Ok(HostDesktopMsg::Error(e)) => anyhow::bail!("{e}"),
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(negotiated && frames > 0);
+        assert!(start.elapsed() >= Duration::from_secs(9));
+        // No FrameAck was sent. The old stream must release the single desktop permit.
+        desktop(&conn).await
+    }).await?
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relay_feedback_limits_backlog_without_blocking_input() -> Result<()> {
+    for tcp in [false, true] {
+        timeout(Duration::from_secs(15), async {
+            let fixture = Fixture::launch(Route::Relay).await?;
+            let conn = if tcp {
+                miryn_host::connection::connect_via_tcp_relay(
+                    &reqwest::Client::new(), &fixture.base, CLIENT_ID, HOST_ID, KEY, Some(TOKEN),
+                ).await?
+            } else {
+                fixture.bridge(BridgeMode::ServerRelay, password(KEY)).await?
+            };
+            let (mut send, mut recv) = conn.open_stream(STREAM_TAG_DESKTOP, 10).await?;
+            write_frame(&mut send, &ClientDesktopMsg::Start { sharp_444: false, vdd: false }).await?;
+            write_frame(&mut send, &ClientDesktopMsg::Ping { seq: RELAY_FEEDBACK_V1, sent_ms: 0 }).await?;
+            let mut id = 0;
+            let mut negotiated = false;
+            while id == 0 || !negotiated {
+                match read_frame(&mut recv).await? {
+                    HostDesktopMsg::Frame(frame) => id = frame.frame_id,
+                    HostDesktopMsg::Status(_) => negotiated = true,
+                    HostDesktopMsg::Error(e) => anyhow::bail!("{e}"),
+                    _ => {}
+                }
+            }
+            // Model a reader limited to 128 KiB/s with 120 ms additional ACK delay.
+            for _ in 0..3 {
+                sleep(Duration::from_millis(120)).await;
+                write_frame(&mut send, &ClientDesktopMsg::FrameAck(id)).await?;
+                let len = recv.read_u32().await? as usize;
+                assert!(len <= miryn_proto::stream::MAX_FRAME_SIZE);
+                let mut buf = vec![0; len];
+                for chunk in buf.chunks_mut(4096) {
+                    recv.read_exact(chunk).await?;
+                    sleep(Duration::from_millis(32)).await;
+                }
+                let HostDesktopMsg::Frame(frame) = bincode::deserialize(&buf)? else {
+                    anyhow::bail!("expected frame");
+                };
+                assert!(frame.frame_id > id);
+                id = frame.frame_id;
+            }
+            // Stop draining video. Control and ordered key/button transitions must still work.
+            sleep(Duration::from_millis(700)).await;
+            for pressed in [true, false] {
+                for event in [
+                    miryn_proto::InputEvent::Key {
+                        code: "KeyA".into(), pressed, ctrl: false, alt: false, shift: false, meta: false,
+                    },
+                    miryn_proto::InputEvent::MouseButton { button: miryn_proto::MouseButton::Left, pressed },
+                ] {
+                    write_frame(&mut send, &ClientDesktopMsg::Input(event)).await?;
+                }
+            }
+            write_frame(&mut send, &ClientDesktopMsg::SetViewOnly(true)).await?;
+            write_frame(&mut send, &ClientDesktopMsg::Input(miryn_proto::InputEvent::MouseWheel { dx: 0, dy: 1 })).await?;
+            write_frame(&mut send, &ClientDesktopMsg::Ping { seq: 42, sent_ms: 124 }).await?;
+            assert!(matches!(read_frame(&mut recv).await?, HostDesktopMsg::Pong { seq: 42, .. }));
+            let HostDesktopMsg::Status(stats) = read_frame(&mut recv).await? else {
+                anyhow::bail!("missing input receipt");
+            };
+            assert!(stats.view_only);
+            assert_eq!((stats.received, stats.injected, stats.blocked, stats.failed), (5, 4, 1, 0));
+            write_frame(&mut send, &ClientDesktopMsg::FrameAck(id)).await?;
+            let HostDesktopMsg::Frame(frame) = read_frame(&mut recv).await? else {
+                anyhow::bail!("missing resumed frame");
+            };
+            assert!(frame.frame_id > id);
+            write_frame(&mut send, &ClientDesktopMsg::Stop).await?;
+            Ok::<_, anyhow::Error>(())
+        }).await??;
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "captures the unlocked Windows desktop in memory over a loopback QUIC relay"]
+#[ignore = "uses the unlocked Windows desktop in memory through a local QUIC relay"]
+async fn windows_relay_feedback_video_recovery() -> Result<()> {
+    miryn_media::input::enable_dpi_awareness();
+    anyhow::ensure!(!miryn_media::desktop_state::is_desktop_locked(), "unlock Windows first");
+    let fixture = Fixture::launch_with_capture(
+        vec![], None, AuthPolicy { fixed_password: Some(KEY.into()), approval_handler: None },
+        CaptureConfig::default(),
+    ).await?;
+    fixture.host.set_capabilities(miryn_host::config::HostCapabilities {
+        clipboard: false, ..Default::default()
+    }).await;
+    let conn = fixture.bridge(BridgeMode::ServerRelay, password(KEY)).await?;
+    assert_eq!(conn.route, Route::Relay);
+    let (mut send, mut recv) = conn.open_stream(STREAM_TAG_DESKTOP, 10).await?;
+    write_frame(&mut send, &ClientDesktopMsg::Start { sharp_444: true, vdd: false }).await?;
+    write_frame(&mut send, &ClientDesktopMsg::Ping { seq: RELAY_FEEDBACK_V1, sent_ms: 0 }).await?;
+    let mut negotiated = false;
+    let mut last_id = 0;
+    for phase in 0..8 {
+        let privacy = phase == 2 || phase == 5;
+        if phase == 1 || phase == 7 {
+            let (width, height) = if phase == 1 { (1600u64, 900u64) } else { (1280, 720) };
+            write_frame(&mut send, &ClientDesktopMsg::Ping {
+                seq: miryn_host::protocol::VIEWPORT_V1, sent_ms: (width << 32) | height,
+            }).await?;
+        }
+        if matches!(phase, 1 | 4 | 7) {
+            write_frame(&mut send, &ClientDesktopMsg::SetCodecPreference {
+                prefer_h264: phase != 4, target_fps: if phase == 4 { 15 } else { 120 },
+            }).await?;
+        }
+        if matches!(phase, 2 | 3 | 5 | 6) {
+            write_frame(&mut send, &ClientDesktopMsg::SetOptions(DesktopOptions {
+                sharp_444: true, vdd: false, privacy_curtain: privacy,
+            })).await?;
+        }
+        write_frame(&mut send, &ClientDesktopMsg::RequestKeyframe).await?;
+        let start = Instant::now();
+        timeout(Duration::from_secs(8), async {
+            let mut count = 0;
+            loop {
+                match read_frame::<_, HostDesktopMsg>(&mut recv).await? {
+                    HostDesktopMsg::Status(_) => {
+                        negotiated = true;
+                        if last_id != 0 {
+                            write_frame(&mut send, &ClientDesktopMsg::FrameAck(last_id)).await?;
+                        }
+                    }
+                    HostDesktopMsg::Frame(frame) => {
+                        assert!(frame.frame_id > last_id);
+                        last_id = frame.frame_id;
+                        if negotiated {
+                            sleep(Duration::from_millis(90)).await;
+                            write_frame(&mut send, &ClientDesktopMsg::FrameAck(last_id)).await?;
+                        }
+                        if frame.options.privacy_curtain != privacy { continue; }
+                        assert!(frame.width <= 1920 && frame.height <= 1080);
+                        let kind = match frame.pixels {
+                            FramePixels::Black if privacy => "privacy",
+                            FramePixels::Black => continue,
+                            FramePixels::Jpeg(data) if !privacy => {
+                                if matches!(phase, 4 | 6) && (frame.width > 1600 || frame.height > 900) {
+                                    continue;
+                                }
+                                if matches!(phase, 4 | 6) {
+                                    let sof = data.windows(2).position(|w| w == [0xff, 0xc0]).unwrap();
+                                    assert_eq!(data[sof + 11], 0x11, "sharp JPEG must use 4:4:4");
+                                }
+                                let rgb = image::load_from_memory(&data)?.into_rgb8();
+                                anyhow::ensure!(rgb.as_raw().iter().any(|v| *v > 8), "empty JPEG");
+                                "JPEG"
+                            }
+                            FramePixels::H264 { keyframe, data } if !privacy => {
+                                if matches!(phase, 4 | 6) { continue; }
+                                assert!(!data.is_empty());
+                                if phase == 7 && (frame.width > 1280 || frame.height > 720) { continue; }
+                                if phase == 3 && count == 0 { assert!(keyframe); }
+                                if keyframe { "IDR" } else { "delta" }
+                            }
+                            _ => anyhow::bail!("unexpected desktop content"),
+                        };
+                        println!("phase {phase}, frame {last_id}, {kind}, {:?}", start.elapsed());
+                        count += 1;
+                        if count >= if matches!(phase, 1 | 3 | 6 | 7) { 4 } else { 1 } { break; }
+                    }
+                    HostDesktopMsg::Error(e) => anyhow::bail!("{e}"),
+                    _ => {}
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        }).await??;
+    }
+    assert!(negotiated);
+    write_frame(&mut send, &ClientDesktopMsg::Stop).await?;
+    Ok(())
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "captures the unlocked Windows desktop in memory and briefly moves the cursor over a loopback QUIC relay"]
 async fn windows_desktop_quic_relay_recovers_after_privacy() -> Result<()> {
+    use windows_sys::Win32::{
+        Foundation::POINT,
+        UI::{
+            Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON},
+            WindowsAndMessaging::{GetCursorPos, SetCursorPos},
+        },
+    };
     miryn_media::input::enable_dpi_awareness();
     anyhow::ensure!(!miryn_media::desktop_state::is_desktop_locked(), "unlock Windows first");
     let fixture = Fixture::launch_with_capture(
@@ -273,7 +481,6 @@ async fn windows_desktop_quic_relay_recovers_after_privacy() -> Result<()> {
             dx: 0, dy: 0,
         })).await?;
     }
-    write_frame(&mut send, &ClientDesktopMsg::Stop).await?;
     timeout(Duration::from_secs(3), async {
         while fixture.host.input_diagnostics().received_wheels < 3 {
             sleep(Duration::from_millis(20)).await;
@@ -282,6 +489,31 @@ async fn windows_desktop_quic_relay_recovers_after_privacy() -> Result<()> {
     let stats = fixture.host.input_diagnostics();
     assert_eq!(stats.blocked_privacy, 1);
     assert_eq!(stats.injected_ok, 2);
+    let position = || -> Result<POINT> {
+        let mut p = POINT::default();
+        anyhow::ensure!(unsafe { GetCursorPos(&mut p) } != 0);
+        Ok(p)
+    };
+    let original = position()?;
+    anyhow::ensure!([VK_LBUTTON, VK_MBUTTON, VK_RBUTTON].into_iter()
+        .all(|vk| unsafe { GetAsyncKeyState(i32::from(vk)) } >= 0), "mouse button held");
+    let x = original.x + if original.x > 12 { -8 } else { 8 };
+    write_frame(&mut send, &ClientDesktopMsg::Input(miryn_proto::InputEvent::MouseMove {
+        x, y: original.y, normalized: false,
+    })).await?;
+    timeout(Duration::from_secs(3), async {
+        while fixture.host.input_diagnostics().injected_ok == stats.injected_ok {
+            sleep(Duration::from_millis(10)).await;
+        }
+    }).await?;
+    let after = position()?;
+    if (after.x - x).abs() <= 2 && (after.y - original.y).abs() <= 2 {
+        anyhow::ensure!(unsafe { SetCursorPos(original.x, original.y) } != 0);
+    } else {
+        anyhow::bail!("expected ({x}, {}), got ({}, {}): {:?}", original.y, after.x, after.y, fixture.host.input_diagnostics());
+    }
+    println!("Input diagnostics: {:?}", fixture.host.input_diagnostics());
+    write_frame(&mut send, &ClientDesktopMsg::Stop).await?;
     Ok(())
 }
 

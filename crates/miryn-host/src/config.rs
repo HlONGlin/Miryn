@@ -88,6 +88,11 @@ pub struct CaptureConfig {
     /// blocks remote input/frames until the local user unlocks the machine (or
     /// confirms in-app fallback).
     pub lock_on_connect: bool,
+    /// When enabled by a `LocalSystem` console-session service host on Windows,
+    /// allows capture and input injection to dynamically attach to secure
+    /// desktops (`Winlogon` login screen, lock screen, UAC prompts) and dispatch
+    /// Ctrl+Alt+Del via `SendSAS`. Defaults to `false`.
+    pub allow_secure_desktop: bool,
     #[cfg(target_os = "linux")]
     pub display: String,
     #[cfg(target_os = "linux")]
@@ -102,6 +107,7 @@ impl Default for CaptureConfig {
             fps: 120,
             mock: false,
             lock_on_connect: false,
+            allow_secure_desktop: false,
             #[cfg(target_os = "linux")]
             display: ":0".into(),
             #[cfg(target_os = "linux")]
@@ -124,6 +130,7 @@ impl HostConfig {
             height: number("MIRYN_CAPTURE_HEIGHT", 2160, 16, 2880)?,
             fps: number("MIRYN_CAPTURE_FPS", 120, 1, 120)?,
             lock_on_connect: env_bool("MIRYN_LOCK_ON_CONNECT", false),
+            allow_secure_desktop: env_bool("MIRYN_ALLOW_SECURE_DESKTOP", false),
             #[cfg(target_os = "linux")]
             display: env::var("MIRYN_DISPLAY").unwrap_or_else(|_| ":0".into()),
             #[cfg(target_os = "linux")]

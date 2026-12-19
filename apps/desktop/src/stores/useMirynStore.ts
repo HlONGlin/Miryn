@@ -29,6 +29,8 @@ interface Store {
   eco: Eco; prefs: Prefs; rdOpts: DesktopOptions; telemetry: Telemetry | null;
   cmdOpen: boolean; drawerOpen: boolean; toast: string; waking: Record<string, string>;
   pendingDesktop: { id: string; ended?: string } | null;
+  desktopPoppedOut: boolean;
+  desktopWindowClosed: (sessionId: string) => void;
   retryDesktop: BridgePrompt | null;
   desktopEnded: (id: string, reason: string) => void;
   applyLock: (state: LockState) => void;
@@ -104,7 +106,7 @@ export const useMirynStore = create<Store>((set, get) => ({
   eco: { tailscale: !isNative, zerotier: false, netbird: false, wireguard: false },
   prefs: defaultPrefs, rdOpts: initialOptions, telemetry: null,
   cmdOpen: false, drawerOpen: false, toast: '', waking: {},
-  pendingDesktop: null, retryDesktop: null,
+  pendingDesktop: null, retryDesktop: null, desktopPoppedOut: false,
   applyLock(lockState) {
     if (lockState.locked) {
       set({ lockState, cmdOpen: false, drawerOpen: false, keyboardLocked: false,
@@ -230,7 +232,13 @@ export const useMirynStore = create<Store>((set, get) => ({
     await get().refresh();
     return count;
   },
-  navigate(activeView) { set({ activeView, sidebarOpen: false, ...(activeView === "desktop" ? {} : { keyboardLocked: false }) }); },
+  navigate(activeView) {
+    if (activeView === 'desktop' && get().desktopPoppedOut) {
+      void bridge.focusDesktopWindow().catch(error => get().notify(errorText(error)));
+      return;
+    }
+    set({ activeView, sidebarOpen: false, ...(activeView === "desktop" ? {} : { keyboardLocked: false }) });
+  },
   notify(toast) {
     window.clearTimeout(toastTimer);
     set({ toast });
@@ -286,6 +294,16 @@ export const useMirynStore = create<Store>((set, get) => ({
       set({ bridgePrompt: prompt, connectionError: '', cmdOpen: false, drawerOpen: false, keyboardLocked: false });
     }
   },
+  desktopWindowClosed(id) {
+    const { pendingDesktop, activeSession, activeView, desktopPoppedOut } = get();
+    if (pendingDesktop?.id === id) {
+      set({ pendingDesktop: { id, ended: pendingDesktop.ended ?? '远控窗口已关闭' } });
+      return;
+    }
+    if (!desktopPoppedOut || activeSession?.sessionId !== id) return;
+    set({ activeSession: null, desktopPoppedOut: false, telemetry: null, keyboardLocked: false,
+      retryDesktop: null, activeView: activeView === 'desktop' ? 'devices' : activeView });
+  },
   desktopEnded(id, reason) {
     const { pendingDesktop, activeSession, sessionPending, lockState } = get();
     if (pendingDesktop?.id === id) {
@@ -304,7 +322,8 @@ export const useMirynStore = create<Store>((set, get) => ({
     if (get().sessionPending || get().lockState.locked) return;
     const existing = get().activeSession;
     const { type, device, bridgeOptions } = session;
-    if (!bridgeOptions && existing?.device.id === device.id && existing.type === type) {
+    if ((!bridgeOptions || get().desktopPoppedOut) && existing?.device.id === device.id && existing.type === type) {
+      if (get().desktopPoppedOut) set({ bridgePrompt: null });
       get().navigate(type);
       return;
     }
@@ -315,7 +334,7 @@ export const useMirynStore = create<Store>((set, get) => ({
       const rdOpts = { ...initialOptions, sharp444: prefs.yuv444, vdd: prefs.vdd };
       if (existing) {
         if (existing.type === 'desktop') await bridge.stopDesktop();
-        set(({ activeView }) => ({ activeSession: null, telemetry: null, activeView: activeView === existing.type ? 'devices' : activeView }));
+        set(({ activeView }) => ({ activeSession: null, desktopPoppedOut: false, telemetry: null, activeView: activeView === existing.type ? 'devices' : activeView }));
       }
       if (type === 'ssh') {
         set({ activeSession: session });
@@ -324,6 +343,15 @@ export const useMirynStore = create<Store>((set, get) => ({
       const sessionId = crypto.randomUUID();
       set({ pendingDesktop: { id: sessionId } });
       const telemetry = await bridge.startDesktop(sessionId, device, rdOpts, bridgeOptions, !!session.viewOnly);
+      let desktopPoppedOut = false;
+      if (isNative && !isAndroid && !get().pendingDesktop?.ended && !get().lockState.locked) {
+        try {
+          await bridge.openDesktopWindow({ sessionId, device, telemetry, options: rdOpts, viewOnly: !!session.viewOnly });
+          desktopPoppedOut = true;
+        } catch {
+          get().notify('无法打开独立窗口，已切换到内嵌桌面');
+        }
+      }
       const ended = get().pendingDesktop?.ended;
       if (ended || get().lockState.locked) {
         await bridge.stopDesktop();
@@ -336,7 +364,11 @@ export const useMirynStore = create<Store>((set, get) => ({
             !!get().accessKey && bridgeOptions.password === get().accessKey,
         }
         : null;
-      set({ pendingDesktop: null, retryDesktop, activeSession: { sessionId, type, device, viewOnly: !!session.viewOnly }, telemetry, rdOpts, activeView: type, sidebarOpen: false, bridgePrompt: null, sessionPending: false });
+      const activeView = get().activeView;
+      set({ pendingDesktop: null, retryDesktop, desktopPoppedOut,
+        activeSession: { sessionId, type, device, viewOnly: !!session.viewOnly }, telemetry, rdOpts,
+        activeView: desktopPoppedOut ? (activeView === 'desktop' ? 'devices' : activeView) : type,
+        sidebarOpen: false, bridgePrompt: null, sessionPending: false });
     } catch (error) {
       const message = errorText(error);
       set({ pendingDesktop: null, connectionError: message, sessionPending: false });
@@ -360,7 +392,7 @@ export const useMirynStore = create<Store>((set, get) => ({
       if (session.type === 'desktop') await bridge.stopDesktop();
       set(({ activeView }) => ({
         activeSession: null, activeView: activeView === session.type ? 'devices' : activeView,
-        telemetry: null, keyboardLocked: false,
+        telemetry: null, keyboardLocked: false, desktopPoppedOut: false,
       }));
       get().notify(reason ?? (session.type === 'desktop' ? '已断开远程桌面连接' : `已退出 ${session.device.name} 的终端`));
     } catch (error) { get().notify(errorText(error)); }

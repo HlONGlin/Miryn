@@ -88,9 +88,16 @@ async fn suspend_desktop(_app: &AppHandle, state: &AppState, locked: &LockState)
     _app.state::<TransferRegistry>().cancel_all();
     let _ = _app.emit("app-lock-changed", locked);
     #[cfg(not(target_os = "android"))]
-    if let Some(window) = _app.get_webview_window("pip") {
-        let _ = window.hide();
-        let _ = window.close();
+    {
+        if let Some(window) = _app.get_webview_window("pip") {
+            let _ = window.hide();
+            let _ = window.close();
+        }
+        *state.desktop_window_session.lock().await = None;
+        if let Some(window) = _app.get_webview_window("desktop") {
+            let _ = window.hide();
+            let _ = window.close();
+        }
     }
     match state.desktop.lock().await.as_mut() {
         Some(ActiveDesktop::Local(local)) => local.channels.clear(),
@@ -317,10 +324,7 @@ async fn bootstrap(state: &AppState) -> Bootstrap {
     let config = state.config().await;
     let host_quic_port = state.host_port().await;
     let server_configured = !config.server_url.is_empty();
-    let temp_password = match state.host_auth().await {
-        Some(auth) => auth.read().await.temp_password.clone(),
-        None => String::new(),
-    };
+    let temp_password = state.host_temp_password().await;
     let mut result = Bootstrap {
         local_device_code: format_device_id(&state.local_device_id),
         platform: state.platform,
@@ -389,7 +393,21 @@ pub async fn remove_saved_device(
 pub async fn pending_incoming_connections(state: State<'_, AppState>) -> Ipc<Vec<ApprovalRequest>> {
     let _transition = state.lock_transition.lock().await;
     require_unlocked(&state).await?;
-    Ok(state.approvals.pending())
+    let mut items = state.approvals.pending();
+    #[cfg(windows)]
+    if let Ok(service_items) = crate::service_status::get_pending_approvals().await {
+        for req in service_items {
+            if !items.iter().any(|existing| existing.request_id == req.request_id) {
+                items.push(ApprovalRequest {
+                    request_id: req.request_id,
+                    caller_device_id: req.caller_device_id,
+                    caller_name: req.caller_name,
+                    route_label: req.route_label,
+                });
+            }
+        }
+    }
+    Ok(items)
 }
 
 #[tauri::command]
@@ -401,10 +419,13 @@ pub async fn respond_incoming_connection(
     let _transition = state.lock_transition.lock().await;
     require_unlocked(&state).await?;
     if state.approvals.respond(&request_id, accept) {
-        Ok(())
-    } else {
-        Err("连接请求已失效".into())
+        return Ok(());
     }
+    #[cfg(windows)]
+    if let Ok(true) = crate::service_status::respond_approval(request_id, accept).await {
+        return Ok(());
+    }
+    Err("连接请求已失效".into())
 }
 
 #[tauri::command]
@@ -1117,15 +1138,24 @@ async fn desktop_frame(
 }
 
 #[tauri::command]
-pub async fn get_desktop_frame(state: State<'_, AppState>, device_id: String) -> Ipc<Response> {
+pub async fn get_desktop_frame(
+    state: State<'_, AppState>,
+    device_id: String,
+    session_id: Option<String>,
+) -> Ipc<Response> {
     let guard = state.desktop.lock().await;
     require_unlocked(&state).await?;
     let session = guard.as_ref().ok_or("桌面会话未启动")?;
     Ok(Response::new(match session {
-        ActiveDesktop::Local(session) if state.local_device_id == device_id => {
+        ActiveDesktop::Local(session) if state.local_device_id == device_id && session_id.is_none() => {
             session.frame.clone()
         }
-        ActiveDesktop::Remote(session) if session.device_id == device_id => session.frame(),
+        ActiveDesktop::Remote(session) if session.device_id == device_id
+            && session_id.as_ref() == Some(&session.session_id) && session.is_active() =>
+        {
+            session.recovery_frame()
+        }
+        ActiveDesktop::Remote(session) if session.device_id == device_id && session_id.is_none() => session.frame(),
         _ => return Err("桌面目标已变更".into()),
     }))
 }
@@ -1136,6 +1166,7 @@ pub async fn subscribe_desktop_frames(
     window: WebviewWindow,
     device_id: String,
     on_frame: Channel<InvokeResponseBody>,
+    fresh_only: Option<bool>,
 ) -> Ipc<()> {
     let mut active = state.desktop.lock().await;
     require_unlocked(&state).await?;
@@ -1150,7 +1181,7 @@ pub async fn subscribe_desktop_frames(
             .map_err(display_error);
     }
     remote_desktop_session(active.as_ref(), &device_id)?
-        .subscribe_frames(label, on_frame)
+        .subscribe_frames(label, on_frame, fresh_only.unwrap_or(false))
         .await
         .map_err(display_error)
 }
@@ -1183,11 +1214,18 @@ pub async fn set_desktop_codec(
     device_id: String,
     prefer_h264: bool,
     target_fps: u32,
+    viewport: Option<[u32; 2]>,
 ) -> Ipc<()> {
     require_unlocked(&state).await?;
     let active = state.desktop.lock().await;
-    remote_desktop_session(active.as_ref(), &device_id)?
-        .send(ClientDesktopMsg::SetCodecPreference {
+    let remote = remote_desktop_session(active.as_ref(), &device_id)?;
+    if let Some([width, height]) = viewport {
+        remote.send(ClientDesktopMsg::Ping {
+            seq: miryn_host::protocol::VIEWPORT_V1,
+            sent_ms: (u64::from(width) << 32) | u64::from(height),
+        }).await.map_err(display_error)?;
+    }
+    remote.send(ClientDesktopMsg::SetCodecPreference {
             prefer_h264,
             target_fps: target_fps.clamp(1, 120),
         })
@@ -1842,10 +1880,24 @@ fn file_progress<'a>(
 #[tauri::command]
 pub async fn stop_desktop_session(_app: AppHandle, state: State<'_, AppState>) -> Ipc<()> {
     #[cfg(not(target_os = "android"))]
-    if let Some(window) = _app.get_webview_window("pip") {
-        let _ = window.hide();
-        let _ = window.close();
+    {
+        if let Some(window) = _app.get_webview_window("pip") {
+            let _ = window.hide();
+            let _ = window.close();
+        }
+        let closed_id = take_desktop_window_session_id(&state).await;
+        if let Some(window) = _app.get_webview_window("desktop") {
+            let _ = window.hide();
+            let _ = window.close();
+        }
+        if let Some(session_id) = closed_id {
+            let _ = _app.emit_to("main", "desktop-window-closed", session_id);
+        }
     }
+    teardown_active_desktop(&state).await
+}
+
+async fn teardown_active_desktop(state: &AppState) -> Ipc<()> {
     if let Some(task) = state.local_capture.lock().await.take() {
         task.abort();
     }
@@ -1875,6 +1927,35 @@ pub async fn stop_desktop_session(_app: AppHandle, state: State<'_, AppState>) -
         *active = None;
     }
     Ok(())
+}
+
+#[cfg(not(target_os = "android"))]
+async fn take_desktop_window_session_id(state: &AppState) -> Option<String> {
+    state
+        .desktop_window_session
+        .lock()
+        .await
+        .take()
+        .and_then(|value| {
+            value
+                .get("sessionId")
+                .and_then(|id| id.as_str())
+                .map(str::to_owned)
+        })
+}
+
+#[cfg(not(target_os = "android"))]
+pub(crate) async fn handle_desktop_window_destroyed(app: &AppHandle, state: &AppState) {
+    remove_frame_subscription(state, "desktop", None).await;
+    let Some(session_id) = take_desktop_window_session_id(state).await else {
+        return;
+    };
+    if let Some(window) = app.get_webview_window("pip") {
+        let _ = window.hide();
+        let _ = window.close();
+    }
+    let _ = teardown_active_desktop(state).await;
+    let _ = app.emit_to("main", "desktop-window-closed", session_id);
 }
 
 #[derive(Clone, Serialize)]
@@ -2209,6 +2290,9 @@ pub async fn open_pip_window(
         let _ = window.close();
         return Err(error);
     }
+    if let Some(desktop_window) = app.get_webview_window("desktop") {
+        let _ = desktop_window.hide();
+    }
     window.show().map_err(display_error)
 }
 
@@ -2220,9 +2304,117 @@ pub async fn close_pip_window(app: AppHandle, state: State<'_, AppState>) -> Ipc
         window.close().map_err(display_error)?;
     }
     if !state.is_locked().await {
+        if let Some(desktop_window) = app.get_webview_window("desktop") {
+            let _ = desktop_window.show();
+            let _ = desktop_window.unminimize();
+            let _ = desktop_window.set_focus();
+        } else {
+            crate::tray::restore(&app);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "android"))]
+#[tauri::command]
+pub async fn open_desktop_window(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session: serde_json::Value,
+) -> Ipc<()> {
+    let _transition = state.lock_transition.lock().await;
+    require_unlocked(&state).await?;
+    let device_name = session
+        .get("device")
+        .and_then(|d| d.get("name"))
+        .and_then(|n| n.as_str())
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .unwrap_or("远端桌面");
+    let title = format!("Miryn · {device_name}");
+    *state.desktop_window_session.lock().await = Some(session.clone());
+    if let Some(window) = app.get_webview_window("desktop") {
+        let _ = window.set_title(&title);
+        let _ = app.emit_to("desktop", "desktop-window-session-changed", &session);
+        window.show().map_err(display_error)?;
+        window.unminimize().map_err(display_error)?;
+        return window.set_focus().map_err(display_error);
+    }
+    let window = WebviewWindowBuilder::new(
+        &app,
+        "desktop",
+        WebviewUrl::App("index.html?desktopWindow=1".into()),
+    )
+    .visible(false)
+    .title(&title)
+    .inner_size(1280.0, 800.0)
+    .min_inner_size(800.0, 520.0)
+    .decorations(false)
+    .resizable(true)
+    .center()
+    .build()
+    .map_err(display_error)?;
+    crate::fit_initial_window(&window);
+    if let Ok(icon) = tauri::image::Image::from_bytes(include_bytes!("../icons/128x128.png")) {
+        let _ = window.set_icon(icon);
+    }
+    if let Err(error) = require_unlocked(&state).await {
+        *state.desktop_window_session.lock().await = None;
+        let _ = window.close();
+        return Err(error);
+    }
+    window.show().map_err(display_error)?;
+    window.set_focus().map_err(display_error)
+}
+
+#[cfg(not(target_os = "android"))]
+#[tauri::command]
+pub async fn close_desktop_window(app: AppHandle, state: State<'_, AppState>) -> Ipc<()> {
+    remove_frame_subscription(&state, "desktop", None).await;
+    let closed_id = take_desktop_window_session_id(&state).await;
+    if let Some(window) = app.get_webview_window("desktop") {
+        let _ = window.hide();
+        window.close().map_err(display_error)?;
+    }
+    if let Some(session_id) = closed_id {
+        let _ = app.emit_to("main", "desktop-window-closed", session_id);
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "android"))]
+#[tauri::command]
+pub async fn focus_desktop_window(app: AppHandle, state: State<'_, AppState>) -> Ipc<()> {
+    require_unlocked(&state).await?;
+    let Some(window) = app.get_webview_window("desktop") else {
+        return Err("远控独立窗口未打开".into());
+    };
+    window.show().map_err(display_error)?;
+    window.unminimize().map_err(display_error)?;
+    window.set_focus().map_err(display_error)
+}
+
+#[cfg(not(target_os = "android"))]
+#[tauri::command]
+pub async fn focus_main_window(app: AppHandle, state: State<'_, AppState>) -> Ipc<()> {
+    if !state.is_locked().await {
         crate::tray::restore(&app);
     }
     Ok(())
+}
+
+#[cfg(not(target_os = "android"))]
+#[tauri::command]
+pub async fn get_desktop_window_session(
+    state: State<'_, AppState>,
+) -> Ipc<Option<serde_json::Value>> {
+    if state.is_locked().await {
+        return Ok(None);
+    }
+    if state.desktop.lock().await.is_none() {
+        return Ok(None);
+    }
+    Ok(state.desktop_window_session.lock().await.clone())
 }
 
 #[cfg(not(target_os = "android"))]

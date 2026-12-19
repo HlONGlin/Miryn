@@ -7,15 +7,102 @@ const vite = await createServer({
   configFile: false, server: { middlewareMode: true, hmr: false, watch: null }, optimizeDeps: { noDiscovery: true },
 });
 after(() => vite.close());
-const { CanvasVideoRenderer } = await vite.ssrLoadModule('/src/lib/videoRenderer.ts');
+const { CanvasVideoRenderer, shouldRecoverVideo } = await vite.ssrLoadModule('/src/lib/videoRenderer.ts');
+const { formatRemoteCursorCss } = await vite.ssrLoadModule('/src/lib/remoteCursor.ts');
 const { useMirynStore: store } = await vite.ssrLoadModule('/src/stores/useMirynStore.ts');
 const { bridge } = await vite.ssrLoadModule('/src/lib/tauriBridge.ts');
 
 const { FileQueue } = await vite.ssrLoadModule('/src/lib/fileQueue.ts');
 
+test('native desktop pop-out keeps the main view, focuses, cleans up and falls back inline', async t => {
+  const native = await createServer({
+    configFile: false, server: { middlewareMode: true, hmr: false, ws: false, watch: null }, optimizeDeps: { noDiscovery: true },
+  });
+  t.after(() => native.close());
+  window.__TAURI_INTERNALS__ = {};
+  try {
+    const { useMirynStore } = await native.ssrLoadModule('/src/stores/useMirynStore.ts');
+    const { bridge } = await native.ssrLoadModule('/src/lib/tauriBridge.ts');
+    const state = useMirynStore.getState;
+    state().applyLock({ locked: false, hasPin: false, autoLockMinutes: 5 });
+    useMirynStore.setState({ activeView: 'settings', notify: () => {} });
+    const session = { type: 'desktop', device: { id: 'peer', name: 'Office' }, viewOnly: true };
+    let starts = 0, focuses = 0, stops = 0, opened;
+    bridge.startDesktop = async () => { starts++; return { route: 'LAN' }; };
+    bridge.openDesktopWindow = async payload => { opened = payload; };
+    bridge.focusDesktopWindow = async () => { focuses++; };
+    bridge.stopDesktop = async () => { stops++; };
+    await state().startSession(session);
+    assert.equal(state().desktopPoppedOut, true);
+    assert.equal(state().activeView, 'settings');
+    assert.deepEqual(opened, { sessionId: state().activeSession.sessionId, device: session.device,
+      options: state().rdOpts, telemetry: state().telemetry, viewOnly: true });
+    await state().startSession(session);
+    assert.equal(focuses, 1);
+    assert.equal(starts, 1);
+    state().desktopWindowClosed('stale');
+    assert.equal(state().desktopPoppedOut, true);
+    state().desktopWindowClosed(opened.sessionId);
+    assert.equal(state().activeSession, null);
+    assert.equal(state().telemetry, null);
+    assert.equal(state().desktopPoppedOut, false);
+    assert.equal(state().activeView, 'settings');
+    assert.equal(stops, 0);
+
+    bridge.openDesktopWindow = async () => { throw Error('window unavailable'); };
+    await state().startSession(session);
+    assert.equal(state().desktopPoppedOut, false);
+    assert.equal(state().activeView, 'desktop');
+    assert.equal(state().activeSession.device.id, 'peer');
+    await state().disconnect();
+    assert.equal(stops, 1);
+  } finally {
+    delete window.__TAURI_INTERNALS__;
+  }
+});
+
+
 function packet(kind) {
   return Uint8Array.of(2, 0, 0, 0, 2, 0, 0, 0, kind, 1).buffer;
 }
+
+test('continuous black keepalives trigger recovery without retrying during protected sessions', () => {
+  assert.equal(shouldRecoverVideo(2999, false, false), false);
+  assert.equal(shouldRecoverVideo(3000, false, false), true);
+  assert.equal(shouldRecoverVideo(3500, false, false, true), false);
+  assert.equal(shouldRecoverVideo(6500, false, false, true), true);
+  assert.equal(shouldRecoverVideo(8000, true, false), false);
+  assert.equal(shouldRecoverVideo(8000, false, true), false);
+});
+
+test('remote cursor formatter allows standard keywords, custom PNG cursors, and sanitizes invalid values', () => {
+  assert.equal(formatRemoteCursorCss(undefined), 'default');
+  assert.equal(formatRemoteCursorCss({ css: 'text', hotspotX: 0, hotspotY: 0, width: 0, height: 0 }), 'text');
+  assert.equal(formatRemoteCursorCss({ css: 'ew-resize', hotspotX: 0, hotspotY: 0, width: 0, height: 0 }), 'ew-resize');
+  assert.equal(formatRemoteCursorCss({ css: 'none', hotspotX: 0, hotspotY: 0, width: 0, height: 0 }), 'none');
+  assert.equal(
+    formatRemoteCursorCss({
+      css: 'auto',
+      dataUrl: 'data:image/png;base64,iVBORw==',
+      hotspotX: 7,
+      hotspotY: 11,
+      width: 32,
+      height: 32,
+    }),
+    'url("data:image/png;base64,iVBORw==") 7 11, auto',
+  );
+  assert.equal(
+    formatRemoteCursorCss({
+      css: 'url(javascript:alert(1))',
+      dataUrl: 'data:text/html;base64,AAAA',
+      hotspotX: -5,
+      hotspotY: 999,
+      width: 32,
+      height: 32,
+    }),
+    'default',
+  );
+});
 
 test('blackout invalidates queued JPEG and decoder callbacks, then accepts fresh video', async () => {
   const draws = [];
@@ -45,6 +132,31 @@ test('blackout invalidates queued JPEG and decoder callbacks, then accepts fresh
   callbacks.output(frame('new-video'));
   assert.deepEqual(draws, ['black', 'new-video']);
   assert.equal(closed, 3);
+  renderer.dispose();
+});
+
+test('silent H264 decoder requests a keyframe, then falls back once without affecting a locked screen', () => {
+  let requests = 0, fallbacks = 0;
+  globalThis.VideoDecoder = class {
+    configure() { this.state = 'configured'; }
+    decode() {}
+    close() { this.state = 'closed'; }
+  };
+  globalThis.EncodedVideoChunk = class {};
+  const renderer = new CanvasVideoRenderer({ width: 2, height: 2 }, { fillRect() {} }, {
+    onNeedKeyframe: () => requests++, onFallback: () => fallbacks++,
+  });
+  renderer.pushFrame(packet(3));
+  renderer.pushFrame(packet(0));
+  renderer.checkProgress(performance.now() + 5000);
+  assert.equal(fallbacks, 0);
+  renderer.pushFrame(packet(3));
+  renderer.checkProgress(performance.now() + 1700);
+  assert.equal(requests, 1);
+  renderer.pushFrame(packet(4));
+  renderer.checkProgress(performance.now() + 4000);
+  renderer.checkProgress(performance.now() + 5500);
+  assert.equal(fallbacks, 1);
   renderer.dispose();
 });
 
@@ -353,6 +465,20 @@ test('failed positioning throttles IPC errors and does not dispatch a stale pres
   await settle();
   assert.equal(h.errors.length, 1);
   assert.deepEqual(h.buttons(), []);
+  h.stop();
+});
+
+test('desktop mouse skips a click on failed positioning and recovers on the next move', async () => {
+  let failed = false;
+  const h = inputHarness(false, undefined, false, async event => {
+    if (event.MouseMove && !failed) { failed = true; throw Error('busy'); }
+  });
+  h.tap(50);
+  await settle();
+  assert.deepEqual(h.buttons(), []);
+  h.tap(50);
+  await settle();
+  assert.deepEqual(h.buttons(), [true, false]);
   h.stop();
 });
 

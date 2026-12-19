@@ -14,5 +14,6 @@ mod input;
 pub mod iroh_bridge;
 pub mod lan_discovery;
 pub mod protocol;
+pub mod service_ipc;
 pub mod session;
 pub mod ws_relay;

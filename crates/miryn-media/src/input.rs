@@ -65,8 +65,12 @@ pub fn is_process_elevated() -> bool {
 #[cfg(target_os = "windows")]
 mod windows_input {
     use super::*;
+    use crate::desktop_state::{
+        is_desktop_locked, is_input_desktop_accessible, send_sas_local, ThreadDesktopTracker,
+    };
     use anyhow::{anyhow, ensure};
     use miryn_proto::MouseButton;
+    use std::sync::Arc;
     use windows::Win32::{
         Foundation::POINT,
         UI::{
@@ -140,35 +144,91 @@ mod windows_input {
         }
     }
 
-    #[derive(Default)]
+    pub type SasHandler = Arc<dyn Fn() -> Result<()> + Send + Sync>;
+
     pub struct SendInputInjector {
-        serialized: Mutex<()>,
+        serialized: Mutex<ThreadDesktopTracker>,
+        allow_secure_desktop: bool,
+        sas_handler: Option<SasHandler>,
+    }
+
+    impl Default for SendInputInjector {
+        fn default() -> Self {
+            Self {
+                serialized: Mutex::new(ThreadDesktopTracker::default()),
+                allow_secure_desktop: false,
+                sas_handler: None,
+            }
+        }
+    }
+
+    pub fn is_ctrl_alt_del(event: &InputEvent) -> bool {
+        matches!(
+            event,
+            InputEvent::Key {
+                code,
+                pressed: true,
+                ctrl: true,
+                alt: true,
+                shift: false,
+                meta: false,
+            } if code == "Delete" || code == "NumpadDecimal"
+        )
     }
 
     impl SendInputInjector {
+        /// Creates an injector for a `LocalSystem` console-session host that
+        /// dynamically switches its worker thread between `Default` and
+        /// `Winlogon` desktops and translates `Ctrl+Alt+Del` into `SendSAS`.
+        pub fn with_secure_desktop(sas_handler: Option<SasHandler>) -> Self {
+            Self {
+                serialized: Mutex::new(ThreadDesktopTracker::default()),
+                allow_secure_desktop: true,
+                sas_handler,
+            }
+        }
+
         pub fn move_cursor_to(&self, x: i32, y: i32) -> Result<()> {
             self.move_cursor_to_checked(x, y).map(|_| ())
         }
 
         pub fn move_cursor_to_checked(&self, x: i32, y: i32) -> Result<InjectOutcome> {
-            if crate::desktop_state::is_desktop_locked() {
-                return Ok(InjectOutcome::SkippedLocked);
-            }
-            let _guard = self
+            let mut tracker = self
                 .serialized
                 .lock()
                 .map_err(|_| anyhow!("SendInput lock poisoned"))?;
-            move_cursor_locked(x, y)
+            if !self.prepare_desktop(&mut tracker)? {
+                return Ok(InjectOutcome::SkippedLocked);
+            }
+            move_cursor_locked(x, y, self.allow_secure_desktop, &mut tracker)
+        }
+
+        fn prepare_desktop(&self, tracker: &mut ThreadDesktopTracker) -> Result<bool> {
+            if !self.allow_secure_desktop {
+                return Ok(!is_desktop_locked());
+            }
+            match tracker.sync_to_input_desktop(false) {
+                Ok(_) => Ok(true),
+                Err(_) => Ok(false),
+            }
         }
 
         pub fn inject_checked(&self, event: &InputEvent) -> Result<InjectOutcome> {
-            if crate::desktop_state::is_desktop_locked() {
-                return Ok(InjectOutcome::SkippedLocked);
-            }
-            let _guard = self
+            let mut tracker = self
                 .serialized
                 .lock()
                 .map_err(|_| anyhow!("SendInput lock poisoned"))?;
+            if !self.prepare_desktop(&mut tracker)? {
+                return Ok(InjectOutcome::SkippedLocked);
+            }
+            if self.allow_secure_desktop && is_ctrl_alt_del(event) {
+                if let Some(handler) = &self.sas_handler {
+                    handler()?;
+                } else {
+                    send_sas_local()?;
+                }
+                return Ok(InjectOutcome::Injected);
+            }
             let mut inputs = Vec::with_capacity(9);
             match *event {
                 InputEvent::MouseMove { x, y, normalized } => {
@@ -183,7 +243,7 @@ mod windows_input {
                     } else {
                         (x, y)
                     };
-                    return move_cursor_locked(px, py);
+                    return move_cursor_locked(px, py, self.allow_secure_desktop, &mut tracker);
                 }
                 InputEvent::MouseButton { button, pressed } => {
                     let (down, up, data) = match button {
@@ -241,7 +301,10 @@ mod windows_input {
                 }
             }
             if !inputs.is_empty() {
-                let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+                let mut sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+                if sent == 0 && self.allow_secure_desktop && tracker.sync_to_input_desktop(true).is_ok() {
+                    sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+                }
                 ensure!(
                     sent as usize == inputs.len(),
                     "SendInput inserted {sent}/{} events",
@@ -252,7 +315,20 @@ mod windows_input {
         }
     }
 
-    fn move_cursor_locked(x: i32, y: i32) -> Result<InjectOutcome> {
+    fn desktop_unavailable(allow_secure_desktop: bool) -> bool {
+        if allow_secure_desktop {
+            !is_input_desktop_accessible()
+        } else {
+            is_desktop_locked()
+        }
+    }
+
+    fn move_cursor_locked(
+        x: i32,
+        y: i32,
+        allow_secure_desktop: bool,
+        tracker: &mut ThreadDesktopTracker,
+    ) -> Result<InjectOutcome> {
         let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
         let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
         let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
@@ -266,12 +342,30 @@ mod windows_input {
                 ny,
                 0,
             )];
-            let sent = unsafe { SendInput(&input, std::mem::size_of::<INPUT>() as i32) };
+            let mut sent = unsafe { SendInput(&input, std::mem::size_of::<INPUT>() as i32) };
+            if sent == 0 && allow_secure_desktop && tracker.sync_to_input_desktop(true).is_ok() {
+                sent = unsafe { SendInput(&input, std::mem::size_of::<INPUT>() as i32) };
+            }
             if sent == 1 && cursor_reached(x, y) {
                 return Ok(InjectOutcome::Injected);
             }
         }
-        unsafe { SetCursorPos(x, y) }?;
+        if desktop_unavailable(allow_secure_desktop) {
+            return Ok(InjectOutcome::SkippedLocked);
+        }
+        unsafe {
+            windows::Win32::Foundation::SetLastError(windows::Win32::Foundation::WIN32_ERROR(0));
+            SetCursorPos(x, y).map_err(|error| anyhow!("SetCursorPos failed: {error}"))?;
+        }
+        // A second desktop client can delay cursor updates. Recheck once
+        // before treating the move as failed and suppressing the next press.
+        if !cursor_reached(x, y) {
+            std::thread::sleep(std::time::Duration::from_millis(4));
+            if desktop_unavailable(allow_secure_desktop) {
+                return Ok(InjectOutcome::SkippedLocked);
+            }
+            ensure!(cursor_reached(x, y), "Windows did not move the pointer to the requested position");
+        }
         Ok(InjectOutcome::InjectedCursorFallback)
     }
 
@@ -280,7 +374,7 @@ mod windows_input {
         if unsafe { GetCursorPos(&mut actual) }.is_err() {
             return false;
         }
-        (actual.x - target_x).abs() <= 2 && (actual.y - target_y).abs() <= 2
+        actual.x.abs_diff(target_x) <= 2 && actual.y.abs_diff(target_y) <= 2
     }
 
     impl InputInjector for SendInputInjector {
@@ -290,8 +384,9 @@ mod windows_input {
     }
 
     fn normalize(pixel: i32, size: i32) -> i32 {
-        let last = size.saturating_sub(1).max(1);
-        (i64::from(pixel.clamp(0, last)) * 65535 / i64::from(last)) as i32
+        // Aim at the centre of the physical pixel, including negative-origin monitors.
+        let span = size.max(1);
+        ((i64::from(pixel.clamp(0, span - 1)) * 65536 + 32768) / i64::from(span)) as i32
     }
 
     fn mouse(flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32, data: u32) -> INPUT {
@@ -442,7 +537,61 @@ mod windows_input {
 }
 
 #[cfg(target_os = "windows")]
-pub use windows_input::{detect_elevated_service_mode, virtual_key, SendInputInjector};
+pub use windows_input::{
+    detect_elevated_service_mode, is_ctrl_alt_del, virtual_key, SasHandler, SendInputInjector,
+};
+
+#[cfg(all(test, target_os = "windows"))]
+mod windows_tests {
+    use super::*;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    #[test]
+    fn detects_ctrl_alt_del_and_dispatches_sas_handler() {
+        let cad = InputEvent::Key {
+            code: "Delete".into(),
+            pressed: true,
+            ctrl: true,
+            alt: true,
+            shift: false,
+            meta: false,
+        };
+        let cad_up = InputEvent::Key {
+            code: "Delete".into(),
+            pressed: false,
+            ctrl: true,
+            alt: true,
+            shift: false,
+            meta: false,
+        };
+        let plain_del = InputEvent::Key {
+            code: "Delete".into(),
+            pressed: true,
+            ctrl: false,
+            alt: false,
+            shift: false,
+            meta: false,
+        };
+        assert!(is_ctrl_alt_del(&cad));
+        assert!(!is_ctrl_alt_del(&cad_up));
+        assert!(!is_ctrl_alt_del(&plain_del));
+
+        if crate::desktop_state::is_input_desktop_accessible() {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let counter = calls.clone();
+            let injector = SendInputInjector::with_secure_desktop(Some(Arc::new(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })));
+            let outcome = injector.inject_checked(&cad).unwrap();
+            assert_eq!(outcome, InjectOutcome::Injected);
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
+    }
+}
 
 #[cfg(target_os = "linux")]
 mod linux_input {

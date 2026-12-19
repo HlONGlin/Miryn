@@ -4,7 +4,7 @@
 
 <br />
 
-[![Version](https://img.shields.io/badge/version-v1.2.5-0EA5E9?style=flat-square&logo=rust&logoColor=white)](https://github.com/HlONGlin/Miryn/releases)
+[![Version](https://img.shields.io/badge/version-v1.3.1-0EA5E9?style=flat-square&logo=rust&logoColor=white)](https://github.com/HlONGlin/Miryn/releases)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20Android-6366F1?style=flat-square)](#全平台能力矩阵)
 [![Transport](https://img.shields.io/badge/transport-QUIC%20TLS%201.3-10B981?style=flat-square)](#智能多链路与外部组网协同)
 [![Zero Plugins](https://img.shields.io/badge/plugins-Zero%20External%20Dependencies-F472B6?style=flat-square)](#核心引擎一览)
@@ -152,11 +152,11 @@ Miryn 是基于 **Rust + Tauri v2 + QUIC 多流复用** 构建的新一代远程
 
 <img src="docs/images/readme/engine-hud.svg" alt="Miryn 核心媒体、虚拟屏、开发者工具箱与零信任安全引擎" width="100%" />
 
-- **高刷、动态码率与锐利文字**：Windows DXGI 1ms 高精度事件驱动采集，最高 **120 FPS** + **4:4:4 锐利模式** + **2×2 双线性缩放**；支持 H.264 运行期动态码率控制（AIMD 拥塞自适应）、WebCodecs 过载关键帧自愈与解码失败自动回退 JPEG，并配备可收起至顶边的悬浮控制面板与精准分层性能 HUD。
-- **低带宽音频与多文件队列**：内置音频静音抑制（DTX，空闲 0 流量发包）；桌面端支持多选与批量拖放文件队列（逐项进度、在途取消、失败重试、锁屏自动清空）。
-- **超级屏 VDD 与无线副屏**：支持物理分辨率 / 1080P / 2K / 4K / 5K 超宽及自适应虚拟屏，另提供隐私黑屏、远端声音/麦克风透传、原生 Win32 剪贴板同步（零子进程黑框）与桌面 PiP 悬浮小窗。
+- **高刷、动态码率与动态远端光标**：Windows DXGI 1ms 高精度事件驱动采集，最高 **120 FPS** + **4:4:4 锐利模式** + **2×2 双线性缩放**；支持 H.264 运行期动态码率控制（AIMD 拥塞自适应）、WebCodecs 过载关键帧自愈与解码失败自动回退 JPEG；内置 **ToDesk 风格独立远控窗口**、可切换的**顶部胶囊 / 贴边拖拽悬浮控制圆球**、精准分层性能 HUD，以及 **动态远端鼠标光标同步**（支持全部标准系统光标与自定义应用 PNG 光标实时切换）。
+- **低带宽音频、无黑屏剪贴板与多文件队列**：内置音频静音抑制（DTX，空闲 0 流量发包）；原生 Win32 剪贴板同步支持窗口聚焦与 `Ctrl+V` 粘贴前即时推送，避免切换复制引发的短暂黑屏重建；桌面端支持多选与批量拖放文件队列（逐项进度、在途取消、失败重试、锁屏自动清空）。
+- **超级屏 VDD 与无线副屏**：支持物理分辨率 / 1080P / 2K / 4K / 5K 超宽及自适应虚拟屏，另提供隐私黑屏、远端声音/麦克风透传与桌面 PiP 悬浮小窗。
 - **内置开发者工具箱**：无需安装额外客户端，复用同一加密隧道即可使用 **内置 SSH/PTY 终端**、**TCP 端口转发**、**本地 SOCKS5 代理** 与自定义宏键盘。
-- **系统锁屏联动与零信任安全**：首次连接核对持久 TLS 证书指纹，支持固定/临时密码、弹窗审批、只读观看、**被控端细粒度能力策略（`MIRYN_ALLOW_*`）** 与 **Argon2id PIN 锁屏**；深度联动 Windows 系统锁屏（`Win+L` 即时切黑屏占位、拦截输入/音频/剪贴板、撤销待审批且不唤起主窗，系统解锁不解除应用 PIN 锁）。
+- **Windows 登录界面直控与零信任安全**：首次连接核对持久 TLS 证书指纹，支持固定/临时密码、弹窗审批、只读观看、**被控端细粒度能力策略（`MIRYN_ALLOW_*`）** 与 **Argon2id PIN 锁屏**；安装版内置纯 Rust `MirynService` 系统服务（`LocalSystem`），无需依赖 Windows 远程桌面（RDP），直接通过公网中继与 9 位设备码即可控制 **Windows 登录界面、锁屏、UAC 安全桌面** 并支持工具栏一键发送 `Ctrl+Alt+Del`（`SendSAS`）。
 - **生产级自建中继观测**：自建节点提供 `/health` 存活与 `/ready` 数据库就绪探针、鉴权流量统计 `/api/v1/relay/stats`、过期中继记录自动分批清理及可选持久中继 TLS 证书。
 
 ---

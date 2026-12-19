@@ -204,7 +204,7 @@ export function SettingsView() {
         {!isAndroid && autostart?.supported && <div className="panel-card">
           <div className="setting-row" style={{"padding":0,"border":"none"}}>
             <div>
-              <div className="setting-title">开机自启动</div>
+              <div className="setting-title">开机自启动与登录界面直控</div>
               <div className="setting-desc">{autostart.detail}</div>
             </div>
             <Switch on={autostart.enabled} label="开机自启动" onClick={() => void toggleAutostart()} />

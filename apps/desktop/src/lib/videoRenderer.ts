@@ -4,6 +4,16 @@ export const FRAME_KIND_RGBA = 2;
 export const FRAME_KIND_H264_KEY = 3;
 export const FRAME_KIND_H264_DELTA = 4;
 
+export function shouldRecoverVideo(
+  sinceDrawMs: number, protectedDesktop: boolean, compatibility: boolean, hasDrawn = false,
+) {
+  // Black keepalives are network activity but never proof of a displayed image.
+  // Once live frames have already been drawn, allow more time for silent keyframe recovery
+  // so window focus switches or clipboard sync bursts do not flash a black recovery overlay.
+  const thresholdMs = hasDrawn ? 6500 : 3000;
+  return !protectedDesktop && !compatibility && sinceDrawMs >= thresholdMs;
+}
+
 export function supportsWebCodecsH264(): boolean {
   return typeof window !== 'undefined' && typeof (window as unknown as { VideoDecoder?: unknown }).VideoDecoder === 'function';
 }
@@ -39,6 +49,7 @@ export class CanvasVideoRenderer {
   private decoderWidth = 0;
   private decoderHeight = 0;
   private awaitingKey = true;
+  private waitingForOutput?: number;
   private lastKeyReq = -Infinity;
   private failures = 0;
   private fallbackRequested = false;
@@ -128,6 +139,7 @@ export class CanvasVideoRenderer {
               const h = frame.displayHeight || height;
               this.sizeCanvas(w, h);
               this.ctx.drawImage(frame, 0, 0, w, h);
+              this.waitingForOutput = undefined;
               this.failures = 0;
               this.setBlackout(false);
               const decodeMs = Math.max(0, t0 - frame.timestamp / 1000);
@@ -177,6 +189,7 @@ export class CanvasVideoRenderer {
     }
 
     if (kind === FRAME_KIND_JPEG || kind === FRAME_KIND_RGBA) {
+      this.waitingForOutput = undefined;
       if (this.decoder) this.closeDecoder();
       this.failures = 0;
     }
@@ -198,6 +211,7 @@ export class CanvasVideoRenderer {
     }
 
     if (kind === FRAME_KIND_H264_KEY || kind === FRAME_KIND_H264_DELTA) {
+      this.waitingForOutput ??= performance.now();
       const isKey = kind === FRAME_KIND_H264_KEY;
       if (isKey && this.jpegBusy) {
         this.generation++;
@@ -239,7 +253,27 @@ export class CanvasVideoRenderer {
     }
   }
 
+  // Some WebView decoders accept chunks indefinitely without output or error.
+  checkProgress(now = performance.now()) {
+    if (this.disposed || this.waitingForOutput === undefined || this.fallbackRequested) return;
+    const delay = now - this.waitingForOutput;
+    if (delay >= 3500 && this.cb.onFallback) {
+      this.closeDecoder();
+      this.fallbackRequested = true;
+      this.cb.onFallback();
+    } else if (delay >= 1300) {
+      this.requestKeyframe();
+    }
+  }
+
+  resetProgress(now = performance.now()) {
+    if (this.waitingForOutput !== undefined) {
+      this.waitingForOutput = now;
+    }
+  }
+
   blackout(width = this.canvas.width, height = this.canvas.height) {
+    this.waitingForOutput = undefined;
     this.generation++;
     this.pendingJpeg = null;
     this.closeDecoder();

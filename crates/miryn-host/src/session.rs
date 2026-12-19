@@ -51,7 +51,8 @@ use crate::{
     input::DesktopInput,
     lan_discovery::listen_lan_discovery,
     protocol::{
-        ClientDesktopMsg, DesktopFrame, DesktopOptions, DisplayInfo, FramePixels, HostDesktopMsg,
+        ClientDesktopMsg, DesktopFrame, DesktopOptions, DesktopStatus, DisplayInfo,
+        FramePixels, HostDesktopMsg, CURSOR_V1, RELAY_FEEDBACK_V1,
         QuicIo, TunnelOpenRequest, TunnelOpenResponse, STREAM_TAG_AUDIO, STREAM_TAG_DESKTOP,
         STREAM_TAG_FILE, STREAM_TAG_FILE_DOWNLOAD, STREAM_TAG_FILE_LIST, STREAM_TAG_MIC,
         STREAM_TAG_SSH, STREAM_TAG_TUNNEL,
@@ -64,7 +65,7 @@ const CONNECTION_STREAM_LIMIT: u32 = CORE_STREAM_LIMIT + TUNNEL_STREAM_LIMIT + 1
 const STREAM_HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 const SYSTEM_LOCK_ENGAGE_TIMEOUT: Duration = Duration::from_secs(3);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum RemoteSessionLockMode {
     Unlocked,
@@ -72,7 +73,7 @@ pub enum RemoteSessionLockMode {
     LocalFallback,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteSessionLockStatus {
     pub active_session: bool,
@@ -283,7 +284,7 @@ impl RemoteLockGate {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteInputDiagnosticsSnapshot {
     pub received_moves: u64,
@@ -438,6 +439,8 @@ pub struct Host {
     lock_on_connect: Arc<AtomicBool>,
     remote_lock: Arc<RemoteSessionLockController>,
     input_diag: Arc<RemoteInputDiagnostics>,
+    #[cfg(target_os = "windows")]
+    sas_handler: Arc<StdMutex<Option<miryn_media::input::SasHandler>>>,
 }
 
 fn bind_direct_socket(addr: SocketAddr) -> std::io::Result<UdpSocket> {
@@ -501,7 +504,14 @@ impl Host {
             lock_on_connect,
             remote_lock: Arc::new(RemoteSessionLockController::default()),
             input_diag: Arc::new(RemoteInputDiagnostics::default()),
+            #[cfg(target_os = "windows")]
+            sas_handler: Arc::new(StdMutex::new(None)),
         })
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn set_sas_handler(&self, handler: Option<miryn_media::input::SasHandler>) {
+        *self.sas_handler.lock().unwrap_or_else(|e| e.into_inner()) = handler;
     }
 
     pub fn auth_state(&self) -> Arc<RwLock<HostAuthState>> {
@@ -1105,6 +1115,7 @@ impl Host {
         let caps = *self.capabilities.read().await;
         match tag {
             STREAM_TAG_DESKTOP => {
+                send.set_priority(10)?;
                 if !caps.desktop {
                     write_frame(
                         &mut send,
@@ -1127,6 +1138,12 @@ impl Host {
                     let _ = recv.stop(0u32.into());
                     return Ok(());
                 };
+                #[cfg(target_os = "windows")]
+                let sas_handler = self
+                    .sas_handler
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
                 serve_desktop(
                     send,
                     recv,
@@ -1137,6 +1154,8 @@ impl Host {
                     self.lock_on_connect.load(Ordering::Acquire),
                     self.remote_lock.clone(),
                     self.input_diag.clone(),
+                    #[cfg(target_os = "windows")]
+                    sas_handler,
                 )
                 .await
             }
@@ -1353,12 +1372,20 @@ impl DesktopDisplays {
                 .physical
                 .iter()
                 .any(|display| display.output.as_deref() == Some(output))
-            || physical
-                .iter()
-                .any(|display| display.output.as_deref() == Some(output))
         {
             return false;
         }
+        let surviving = physical.iter().find(|d| d.output.as_deref() == Some(output));
+        if let Some(current) = surviving {
+            let previous = self.target();
+            let old = &previous.region;
+            if (old.x, old.y, old.info.width, old.info.height)
+                == (current.x, current.y, current.info.width, current.info.height)
+            {
+                return false;
+            }
+        }
+        let keep_selection = surviving.is_some();
         // Keep surviving display indices and do not reuse the removed ID in the new list.
         let mut next_index = self
             .physical
@@ -1385,7 +1412,9 @@ impl DesktopDisplays {
             .find(|display| display.info.primary)
             .unwrap_or(&physical[0])
             .clone();
-        self.selected_index = self.primary.info.index;
+        if !keep_selection {
+            self.selected_index = self.primary.info.index;
+        }
         self.physical = physical;
         true
     }
@@ -1494,13 +1523,55 @@ impl DesktopDisplays {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct CodecPreference {
+    viewport: Option<(u32, u32)>,
     prefer_h264: bool,
     fps: u32,
+    relay: bool,
 }
 
 impl CodecPreference {
+    fn for_link(prefer_h264: bool, fps: u32, relay: bool) -> Self {
+        Self {
+            prefer_h264,
+            fps: fps.clamp(1, 120),
+            viewport: None,
+            relay,
+        }
+    }
+
     fn frame_interval(self) -> Duration {
         Duration::from_secs_f64(1.0 / f64::from(self.fps))
+    }
+}
+
+/// QUIC's local write completion only covers the first hop of a relay.
+/// Allow about 100 ms of H.264 frames at high rates, or one independent image.
+#[derive(Default)]
+struct RelayWindow {
+    pending: std::collections::VecDeque<(u64, time::Instant, bool)>,
+}
+
+impl RelayWindow {
+    fn full(&self, fps: u32) -> bool {
+        let limit = fps.div_ceil(10).clamp(3, 12) as usize;
+        self.pending.len() >= limit || self.pending.iter().any(|entry| entry.2)
+    }
+
+    fn deadline(&self) -> Option<time::Instant> {
+        self.pending.front().map(|entry| entry.1 + Duration::from_secs(10))
+    }
+
+    fn sent(&mut self, id: u64, independent: bool, now: time::Instant) {
+        self.pending.push_back((id, now, independent));
+    }
+
+    fn acknowledge(&mut self, id: u64) -> Option<Duration> {
+        let mut delay = None;
+        while self.pending.front().is_some_and(|entry| entry.0 <= id) {
+            let (_, sent_at, _) = self.pending.pop_front()?;
+            delay = Some(sent_at.elapsed());
+        }
+        delay
     }
 }
 
@@ -1565,6 +1636,7 @@ async fn serve_desktop(
     lock_on_connect: bool,
     remote_lock: Arc<RemoteSessionLockController>,
     input_diag: Arc<RemoteInputDiagnostics>,
+    #[cfg(target_os = "windows")] sas_handler: Option<miryn_media::input::SasHandler>,
 ) -> Result<()> {
     let ClientDesktopMsg::Start { sharp_444, vdd } =
         timeout(Duration::from_secs(5), read_frame(&mut recv)).await??
@@ -1577,17 +1649,16 @@ async fn serve_desktop(
         privacy_curtain: false,
     });
     let writing = options.subscribe();
-    let initial_codec = CodecPreference {
-        prefer_h264: false,
-        fps: config.fps.clamp(1, 120),
-    };
+    let initial_codec = CodecPreference::for_link(false, config.fps, is_relay);
+    let (feedback, mut acknowledged) = watch::channel(None::<u64>);
+    let mut status = DesktopStatus::default();
     let (codec, mut encoding) = watch::channel(initial_codec);
     let writing_codec = codec.subscribe();
     let (keyframe_requests, mut keyframes) = watch::channel(0u64);
     // Keep dependent H.264 samples in order and bound network backpressure to one waiting frame.
     let (frames, mut newest) =
         mpsc::channel::<(Arc<CaptureTarget>, CodecPreference, DesktopFrame)>(1);
-    let (replies, mut response) = mpsc::channel(8);
+    let (replies, mut response) = mpsc::channel(16);
     #[cfg(target_os = "android")]
     if !config.mock && !crate::android::is_capture_active() {
         finish_desktop_stream(&mut send, Some("请在被控手机上授权 Miryn 录屏后重试".into())).await?;
@@ -1616,14 +1687,27 @@ async fn serve_desktop(
     let (selected, mut selecting) = watch::channel(initial_target.clone());
     let writing_target = selected.subscribe();
     let (clipboard, mut writes) = mpsc::channel::<String>(8);
-    let mut input = DesktopInput::new(config.clone(), initial_target.region.clone());
+    let mut input = DesktopInput::new(
+        config.clone(),
+        initial_target.region.clone(),
+        #[cfg(target_os = "windows")]
+        sas_handler,
+    );
     let mut pressed = HashMap::new();
     let mut view_only = false;
+    let mut move_failed = false;
     capture.select_display(initial_target.region.clone(), initial_target.resolution);
     #[cfg(target_os = "windows")]
     let mut display_failures = capture.display_failures();
     #[cfg(target_os = "windows")]
+    let mut cursor_rx = capture.cursor_state();
+    #[cfg(not(target_os = "windows"))]
+    let mut cursor_rx: Option<watch::Receiver<Option<crate::protocol::CursorShape>>> = None;
+    let mut cursor_enabled = false;
+    #[cfg(target_os = "windows")]
     let mut host_lock_rx = capture.lock_state();
+    #[cfg(target_os = "windows")]
+    let lock_monitor = capture.lock_monitor();
     #[cfg(target_os = "windows")]
     let clipboard_lock_rx = capture.lock_state();
     #[cfg(target_os = "windows")]
@@ -1649,8 +1733,11 @@ async fn serve_desktop(
     }
     let (local_cmd_tx, mut local_cmd_rx) = mpsc::channel::<LocalLockCommand>(8);
     let _lock_guard = remote_lock.attach(local_cmd_tx, remote_gate.status());
-    let (gate_locked_tx, mut gate_locked_rx) = watch::channel(remote_gate.is_blocked());
+    let (gate_locked_tx, mut gate_locked_rx) = watch::channel(host_locked || remote_gate.is_blocked());
     let clipboard_gate_rx = gate_locked_tx.subscribe();
+    let writer_gate = gate_locked_tx.subscribe();
+    #[cfg(target_os = "windows")]
+    let writer_lock = capture.lock_state();
     write_desktop_message(&mut send, &HostDesktopMsg::Displays(displays.list())).await?;
     let mut abr = AdaptiveBitrate::new(is_relay);
     let bitrate_scale = Arc::new(AtomicU16::new(abr.scale_pct()));
@@ -1659,15 +1746,33 @@ async fn serve_desktop(
     let (finish, mut finishing) = oneshot::channel::<Option<String>>();
     let writer = async {
         let mut last_h264_frame = None;
+        let mut flight = RelayWindow::default();
+        let mut feedback_ms = 0.0_f32;
         loop {
+            let deadline = flight.deadline();
             tokio::select! {
                 biased;
                 error = &mut finishing => return finish_desktop_stream(&mut send, error.unwrap_or(None)).await,
+                result = acknowledged.changed() => {
+                    result?;
+                    let id = (*acknowledged.borrow_and_update()).unwrap_or_default();
+                    if let Some(delay) = flight.acknowledge(id) {
+                        feedback_ms = delay.as_secs_f32() * 1000.0;
+                    }
+                }
+                _ = time::sleep_until(deadline.unwrap_or_else(time::Instant::now)), if deadline.is_some() => {
+                    bail!("中继长时间未收到控制端收帧确认");
+                }
                 Some(reply) = response.recv() => write_desktop_message(&mut send, &reply).await?,
-                Some((target, preference, frame)) = newest.recv() => {
+                Some((target, preference, frame)) = newest.recv(), if !flight.full(writing_codec.borrow().fps) => {
+                    #[cfg(target_os = "windows")]
+                    let os_locked = writer_lock.as_ref().is_some_and(|rx| *rx.borrow());
+                    #[cfg(not(target_os = "windows"))]
+                    let os_locked = false;
                     if !Arc::ptr_eq(&target, &writing_target.borrow())
                         || frame.options != *writing.borrow()
                         || preference != *writing_codec.borrow()
+                        || ((os_locked || *writer_gate.borrow()) && !matches!(frame.pixels, FramePixels::Black))
                     {
                         last_h264_frame = None;
                         continue;
@@ -1683,10 +1788,15 @@ async fn serve_desktop(
                         _ => last_h264_frame = None,
                     }
                     let send_started = Instant::now();
+                    let id = frame.frame_id;
+                    let large = !matches!(frame.pixels, FramePixels::H264 { .. });
                     write_desktop_message(&mut send, &HostDesktopMsg::Frame(frame)).await?;
+                    if acknowledged.borrow().is_some() {
+                        flight.sent(id, large, time::Instant::now());
+                    }
                     let send_ms = send_started.elapsed().as_secs_f32() * 1000.0;
                     let rtt_ms = writer_conn.rtt().as_secs_f32() * 1000.0;
-                    let next_scale = abr.observe(send_ms, rtt_ms, Instant::now());
+                    let next_scale = abr.observe(send_ms, rtt_ms.max(feedback_ms), Instant::now());
                     writer_bitrate_scale.store(next_scale, Ordering::Relaxed);
                 }
             }
@@ -1725,8 +1835,32 @@ async fn serve_desktop(
                         #[cfg(not(target_os = "windows"))]
                         let host_lock_fut = std::future::pending::<Result<(), watch::error::RecvError>>();
 
+                        let cursor_fut = async {
+                            match cursor_rx.as_mut() {
+                                Some(rx) if cursor_enabled => rx.changed().await,
+                                _ => std::future::pending().await,
+                            }
+                        };
+
                         tokio::select! {
                             message = &mut incoming => break message?,
+                            result = cursor_fut => {
+                                if result.is_err() {
+                                    cursor_rx = None;
+                                    continue;
+                                }
+                                let shape = cursor_rx
+                                    .as_mut()
+                                    .and_then(|rx| rx.borrow_and_update().clone());
+                                if !host_locked
+                                    && !remote_gate.is_blocked()
+                                    && !options.borrow().privacy_curtain
+                                {
+                                    if let Some(shape) = shape {
+                                        let _ = replies.try_send(HostDesktopMsg::Cursor(shape));
+                                    }
+                                }
+                            }
                             Some(cmd) = local_cmd_rx.recv() => {
                                 match cmd {
                                     LocalLockCommand::Unlock => {
@@ -1734,7 +1868,7 @@ async fn serve_desktop(
                                         if remote_gate.unlock_local() {
                                             tracing::info!("remote session unlocked locally by host user");
                                             remote_lock.publish(remote_gate.status());
-                                            let _ = gate_locked_tx.send_replace(false);
+                                            let _ = gate_locked_tx.send_replace(host_locked);
                                             if was_blocked {
                                                 keyframe_requests.send_modify(|value| *value = value.wrapping_add(1));
                                             }
@@ -1746,14 +1880,22 @@ async fn serve_desktop(
                                     }
                                 }
                             }
-                            _ = lock_poll.tick(), if remote_gate.needs_poll() => {
+                            _ = lock_poll.tick(), if host_locked || remote_gate.needs_poll() => {
                                 let os_locked = miryn_media::desktop_state::is_desktop_locked();
                                 #[cfg(target_os = "windows")]
                                 {
-                                    if os_locked && !host_locked {
-                                        release_input(&mut input, &mut pressed).await;
+                                    let desktop_blocked = if config.allow_secure_desktop {
+                                        !miryn_media::desktop_state::is_input_desktop_accessible()
+                                    } else {
+                                        os_locked
+                                    };
+                                    // A paused or stalled capture worker cannot be the only
+                                    // source of unlock notifications. Route changes through
+                                    // the same watch as capture, clipboard and the writer.
+                                    if host_locked != desktop_blocked {
+                                        lock_monitor.send_replace(desktop_blocked);
+                                        continue;
                                     }
-                                    host_locked = os_locked;
                                 }
                                 let was_blocked = remote_gate.is_blocked();
                                 if remote_gate.observe_os_lock(os_locked, Instant::now()) {
@@ -1763,7 +1905,7 @@ async fn serve_desktop(
                                     }
                                     tracing::info!(mode = ?remote_gate.status().mode, os_locked, "remote session lock gate transitioned");
                                     remote_lock.publish(remote_gate.status());
-                                    let _ = gate_locked_tx.send_replace(now_blocked);
+                                    let _ = gate_locked_tx.send_replace(host_locked || now_blocked);
                                     if was_blocked && !now_blocked {
                                         pressed.clear();
                                         keyframe_requests.send_modify(|value| *value = value.wrapping_add(1));
@@ -1811,19 +1953,16 @@ async fn serve_desktop(
                                         tracing::info!("host desktop locked; releasing remote input");
                                         release_input(&mut input, &mut pressed).await;
                                     }
+                                    let was_blocked = host_locked || remote_gate.is_blocked();
                                     host_locked = now_locked;
-                                    let was_blocked = remote_gate.is_blocked();
                                     if remote_gate.observe_os_lock(now_locked, Instant::now()) {
-                                        let now_blocked = remote_gate.is_blocked();
-                                        if !was_blocked && now_blocked {
-                                            release_input(&mut input, &mut pressed).await;
-                                        }
                                         remote_lock.publish(remote_gate.status());
-                                        let _ = gate_locked_tx.send_replace(now_blocked);
-                                        if was_blocked && !now_blocked {
-                                            pressed.clear();
-                                            keyframe_requests.send_modify(|value| *value = value.wrapping_add(1));
-                                        }
+                                    }
+                                    let now_blocked = host_locked || remote_gate.is_blocked();
+                                    gate_locked_tx.send_replace(now_blocked);
+                                    if was_blocked && !now_blocked {
+                                        pressed.clear();
+                                        keyframe_requests.send_modify(|value| *value = value.wrapping_add(1));
                                     }
                                 }
                                 #[cfg(not(target_os = "windows"))]
@@ -1846,6 +1985,7 @@ async fn serve_desktop(
                         options.send_replace(next);
                     }
                     ClientDesktopMsg::Input(event) => {
+                        let moving = matches!(event, InputEvent::MouseMove { .. });
                         let block_reason = if view_only {
                             Some(InputBlockReason::ViewOnly)
                         } else if options.borrow().privacy_curtain {
@@ -1857,13 +1997,85 @@ async fn serve_desktop(
                         } else {
                             None
                         };
-                        apply_desktop_input(&mut input, &mut pressed, event, block_reason, &input_diag).await;
+                        status.received += 1;
+                        if block_reason.is_none() && move_failed && matches!(event, InputEvent::MouseButton { pressed: true, .. }) {
+                            // Do not press on an old window after a failed move. Releases always pass.
+                            input_diag.record_received(&event);
+                            input_diag.record_error(&anyhow::anyhow!("pointer positioning failed"));
+                            status.failed += 1;
+                            continue;
+                        }
+                        let outcome = apply_desktop_input(&mut input, &mut pressed, event, block_reason, &input_diag).await;
+                        if moving {
+                            move_failed = !matches!(outcome, InputResult::Injected);
+                        }
+                        match outcome {
+                            InputResult::Injected => status.injected += 1,
+                            InputResult::Blocked => status.blocked += 1,
+                            InputResult::Failed => status.failed += 1,
+                        }
                     }
                     ClientDesktopMsg::SetViewOnly(flag) => {
                         view_only = flag;
                         if flag { release_input(&mut input, &mut pressed).await; }
                     }
-                    ClientDesktopMsg::Ping { seq, sent_ms } => { replies.send(HostDesktopMsg::Pong { seq, echo_ms: sent_ms }).await?; }
+                    ClientDesktopMsg::Ping { seq, sent_ms } => {
+                        if seq == crate::protocol::VIEWPORT_V1 {
+                            let width = (sent_ms >> 32) as u32;
+                            let height = sent_ms as u32;
+                            if (320..=8192).contains(&width) && (320..=8192).contains(&height) {
+                                codec.send_if_modified(|old| {
+                                    if old.viewport == Some((width, height)) { return false; }
+                                    old.viewport = Some((width, height));
+                                    true
+                                });
+                            }
+                        } else if seq == RELAY_FEEDBACK_V1 && sent_ms == 0 {
+                            feedback.send_if_modified(|id| {
+                                if id.is_some() { return false; }
+                                *id = Some(0);
+                                true
+                            });
+                            // TCP/WS terminates at the local QUIC listener.
+                            codec.send_if_modified(|old| {
+                                if old.relay { return false; }
+                                old.relay = true;
+                                true
+                            });
+                        } else if seq == CURSOR_V1 && sent_ms == 0 {
+                            cursor_enabled = true;
+                            if !host_locked
+                                && !remote_gate.is_blocked()
+                                && !options.borrow().privacy_curtain
+                            {
+                                if let Some(shape) = cursor_rx
+                                    .as_mut()
+                                    .and_then(|rx| rx.borrow_and_update().clone())
+                                {
+                                    let _ = replies.try_send(HostDesktopMsg::Cursor(shape));
+                                }
+                            }
+                        } else {
+                            replies.send(HostDesktopMsg::Pong { seq, echo_ms: sent_ms }).await?;
+                        }
+                        if feedback.borrow().is_some() {
+                            status.os_locked = host_locked;
+                            status.session_locked = remote_gate.is_blocked();
+                            status.view_only = view_only;
+                            status.privacy = options.borrow().privacy_curtain;
+                            replies.send(HostDesktopMsg::Status(status)).await?;
+                        }
+                    }
+                    ClientDesktopMsg::FrameAck(id) => {
+                        feedback.send_if_modified(|last| {
+                            if last.is_some_and(|previous| id > previous) {
+                                *last = Some(id);
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                    }
                     ClientDesktopMsg::SelectDisplay(index) => {
                         if displays.select(index) {
                             let target = displays.target();
@@ -1880,7 +2092,8 @@ async fn serve_desktop(
                     }
                     ClientDesktopMsg::SetCodecPreference { prefer_h264, target_fps } => {
                         codec.send_if_modified(|old| {
-                            let next = CodecPreference { prefer_h264, fps: target_fps.clamp(1, 120) };
+                            let mut next = CodecPreference::for_link(prefer_h264, target_fps, old.relay);
+                            next.viewport = old.viewport;
                             if *old == next { return false; }
                             *old = next;
                             true
@@ -1945,6 +2158,8 @@ async fn serve_desktop(
                     result = keyframes.changed() => result?,
                     result = gate_locked_rx.changed() => result?,
                 }
+                // Wait for room before sampling, so a slow receiver gets a fresh surface.
+                let permit = frames.reserve().await?;
                 let next = selecting.borrow_and_update().clone();
                 if !Arc::ptr_eq(&target, &next) {
                     capture.select_display(next.region.clone(), next.resolution);
@@ -1958,7 +2173,7 @@ async fn serve_desktop(
                 // placeholder frames, keep a low-overhead 500ms keepalive cadence and
                 // wake immediately via `gate_locked_rx.changed()` on unlock.
                 next_capture = time::Instant::now()
-                    + if gate_locked && !current.privacy_curtain {
+                    + if effective_privacy {
                         Duration::from_millis(500)
                     } else {
                         preference.frame_interval()
@@ -1975,15 +2190,21 @@ async fn serve_desktop(
                     capture.privacy(current.privacy_curtain, &primary).await;
                     last_privacy = current.privacy_curtain;
                 }
-                let Some(frame) = capture.next(current.sharp_444, effective_privacy, CaptureVideo {
+                let next_frame = capture.next(current.sharp_444, effective_privacy, CaptureVideo {
                     target_fps: preference.fps,
+                    #[cfg(target_os = "windows")]
+                    viewport: preference.viewport,
+                    #[cfg(target_os = "windows")]
+                    relay: preference.relay,
                     #[cfg(target_os = "windows")]
                     prefer_h264: preference.prefer_h264,
                     #[cfg(target_os = "windows")]
                     force_keyframe,
                     #[cfg(target_os = "windows")]
                     bitrate_scale_pct: bitrate_scale.load(Ordering::Relaxed),
-                }).await? else {
+                });
+                let Some(frame) = timeout(Duration::from_secs(7), next_frame)
+                    .await.context("被控端采集或编码超时，请重新连接")?? else {
                     continue;
                 };
                 #[cfg(target_os = "windows")]
@@ -1991,11 +2212,18 @@ async fn serve_desktop(
                     last_encoded = Some((target.clone(), current, preference, _keyframe_request, gate_locked));
                 }
                 frame_id += 1;
-                frames.send((target.clone(), preference, DesktopFrame {
+                if preference.relay {
+                    if let FramePixels::Jpeg(bytes) = &frame.pixels {
+                        // Even on legacy peers, pace independent JPEG frames by bytes.
+                        let delay = Duration::from_secs_f64((bytes.len() as f64 / 500_000.0).clamp(0.08, 0.5));
+                        next_capture = next_capture.max(time::Instant::now() + delay);
+                    }
+                }
+                permit.send((target.clone(), preference, DesktopFrame {
                     frame_id, width: frame.width, height: frame.height, pixels: frame.pixels,
                     capture_ms: frame.capture_ms, encode_ms: frame.encode_ms, options: current,
                     vdd_active: target.vdd_active, vdd_simulated: target.vdd_simulated,
-                })).await?;
+                }));
             }
         } => (result, false),
         result = async {
@@ -2080,33 +2308,43 @@ async fn finish_desktop_stream(send: &mut SendStream, error: Option<String>) -> 
     Ok(())
 }
 
+enum InputResult {
+    Injected,
+    Blocked,
+    Failed,
+}
+
 async fn apply_desktop_input(
     input: &mut DesktopInput,
     pressed: &mut HashMap<String, InputEvent>,
     event: InputEvent,
     block_reason: Option<InputBlockReason>,
     diag: &RemoteInputDiagnostics,
-) {
+) -> InputResult {
     diag.record_received(&event);
     if let Some(reason) = block_reason {
         diag.record_blocked(reason);
-        return;
+        return InputResult::Blocked;
     }
     match input.inject(&event).await {
         Ok(InjectOutcome::Injected) => {
             diag.record_injected_ok();
             track_input(pressed, event);
+            InputResult::Injected
         }
         Ok(InjectOutcome::InjectedCursorFallback) => {
             diag.record_cursor_fallback();
             track_input(pressed, event);
+            InputResult::Injected
         }
         Ok(InjectOutcome::SkippedLocked) => {
             diag.record_skipped_locked();
+            InputResult::Blocked
         }
         Err(error) => {
             diag.record_error(&error);
             tracing::warn!(%error, "desktop input injection failed");
+            InputResult::Failed
         }
     }
 }
@@ -2178,6 +2416,15 @@ mod tests {
             VddController::with_driver_status(false),
         );
         assert!(displays.select(1));
+        let mut moved = left.clone();
+        moved.x = -160;
+        moved.info.width = 160;
+        assert!(displays.recover_disconnected_display(
+            "left", vec![main.clone(), moved.clone(), right.clone()]
+        ));
+        assert_eq!(displays.target().region.x, -160);
+        assert_eq!(displays.target().region.info.width, 160);
+        assert!(!displays.recover_disconnected_display("left", vec![moved]));
         assert!(!displays.recover_disconnected_display("right", vec![main.clone(), left]));
         let renumbered = display(1, "right", false);
         assert!(displays.recover_disconnected_display("left", vec![main, renumbered]));
@@ -2199,7 +2446,12 @@ mod tests {
             ..CaptureConfig::default()
         };
         let display = Capture::new(config.clone()).displays().await.remove(0);
-        let mut input = DesktopInput::new(config, display);
+        let mut input = DesktopInput::new(
+            config,
+            display,
+            #[cfg(target_os = "windows")]
+            None,
+        );
         let mut pressed = HashMap::new();
         let message = bincode::serialize(&ClientDesktopMsg::SetViewOnly(true)).unwrap();
         assert_eq!(&message[..4], &7u32.to_le_bytes());
@@ -2236,7 +2488,12 @@ mod tests {
             ..CaptureConfig::default()
         };
         let display = Capture::new(config.clone()).displays().await.remove(0);
-        let mut input = DesktopInput::new(config, display);
+        let mut input = DesktopInput::new(
+            config,
+            display,
+            #[cfg(target_os = "windows")]
+            None,
+        );
         let mut pressed = HashMap::new();
         let diag = RemoteInputDiagnostics::default();
 
@@ -2298,6 +2555,51 @@ mod tests {
         assert_eq!(cleared.blocked_session_lock, 0);
         assert_eq!(cleared.injected_ok, 0);
         assert_eq!(cleared.send_input_fallback_moves, 0);
+    }
+
+    #[test]
+    fn high_fps_preserves_target_and_bounds_relay_backlog() {
+        for relay in [true, false] {
+            for fps in [15, 30, 60, 90, 120, 240] {
+                let codec = CodecPreference::for_link(true, fps, relay);
+                assert_eq!(codec.fps, fps.min(120));
+            }
+        }
+        let mut flight = RelayWindow::default();
+        for id in 1..=12 {
+            assert!(!flight.full(120));
+            flight.sent(id, false, time::Instant::now());
+            assert_eq!(flight.full(60), id >= 6);
+            assert_eq!(flight.full(90), id >= 9);
+        }
+        assert!(flight.full(120));
+        flight.acknowledge(12);
+        flight.sent(13, true, time::Instant::now());
+        assert!(flight.full(120));
+    }
+
+    #[test]
+    fn relay_window_tracks_sent_ids_and_expires_the_oldest_sample() {
+
+        let mut flight = RelayWindow::default();
+        let start = time::Instant::now();
+        for id in [4, 7, 9] {
+            assert!(!flight.full(30));
+            flight.sent(id, false, start);
+        }
+        assert!(flight.full(30));
+        assert_eq!(flight.deadline(), Some(start + Duration::from_secs(10)));
+        assert!(flight.acknowledge(3).is_none());
+        assert!(flight.full(30));
+        assert!(flight.acknowledge(7).is_some());
+        assert!(!flight.full(30));
+        flight.sent(10, true, start);
+        assert!(flight.full(30));
+        flight.acknowledge(9);
+        assert!(flight.full(30));
+        flight.acknowledge(10);
+        assert!(!flight.full(30));
+        assert!(flight.deadline().is_none());
     }
 
     #[test]

@@ -9,6 +9,8 @@ mod mesh_wizard;
 mod remote;
 #[cfg(not(target_os = "android"))]
 mod single_instance;
+#[cfg(windows)]
+pub mod service_status;
 mod state;
 #[cfg(not(target_os = "android"))]
 mod tray;
@@ -34,7 +36,7 @@ fn take_instant_link(state: tauri::State<'_, PendingLink>) -> Option<String> {
 }
 
 #[cfg(not(target_os = "android"))]
-fn fit_initial_window(window: &WebviewWindow) {
+pub(crate) fn fit_initial_window(window: &WebviewWindow) {
     let (Ok(Some(monitor)), Ok(size)) = (window.current_monitor(), window.outer_size()) else {
         return;
     };
@@ -137,6 +139,14 @@ pub fn run() {
                 let app_state = handle.state::<state::AppState>();
                 app_state.watch_external_channels().await;
             });
+            #[cfg(windows)]
+            {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let app_state = handle.state::<state::AppState>();
+                    app_state.watch_service_approvals().await;
+                });
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -148,6 +158,18 @@ pub fn run() {
                             &app.state::<state::AppState>(),
                             "pip",
                             None,
+                        )
+                        .await;
+                    }
+                });
+            }
+            if window.label() == "desktop" && matches!(event, tauri::WindowEvent::Destroyed) {
+                let app = window.app_handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    if app.get_webview_window("desktop").is_none() {
+                        commands::handle_desktop_window_destroyed(
+                            &app,
+                            &app.state::<state::AppState>(),
                         )
                         .await;
                     }
@@ -248,6 +270,16 @@ pub fn run() {
             commands::open_pip_window,
             #[cfg(not(target_os = "android"))]
             commands::close_pip_window,
+            #[cfg(not(target_os = "android"))]
+            commands::open_desktop_window,
+            #[cfg(not(target_os = "android"))]
+            commands::close_desktop_window,
+            #[cfg(not(target_os = "android"))]
+            commands::focus_desktop_window,
+            #[cfg(not(target_os = "android"))]
+            commands::focus_main_window,
+            #[cfg(not(target_os = "android"))]
+            commands::get_desktop_window_session,
             commands::update_desktop_options,
             commands::get_desktop_telemetry,
             commands::get_desktop_input_diagnostics,

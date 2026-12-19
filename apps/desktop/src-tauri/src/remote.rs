@@ -8,11 +8,13 @@ use std::{
 };
 
 use anyhow::{bail, ensure, Context, Result};
+use base64::{engine::general_purpose::STANDARD, Engine};
 use miryn_host::{
     audio::{read_audio_packet, AudioCapture, AudioPlayback},
-    connection::RemoteConnection,
+    connection::{RemoteConnection, Route},
     protocol::{
-        ClientDesktopMsg, DesktopFrame, DesktopOptions, DisplayInfo, FramePixels, HostDesktopMsg,
+        ClientDesktopMsg, CursorShape, DesktopFrame, DesktopOptions, DesktopStatus, DisplayInfo,
+        FramePixels, HostDesktopMsg, CURSOR_V1, MAX_CURSOR_PNG_BYTES, RELAY_FEEDBACK_V1,
         STREAM_TAG_AUDIO, STREAM_TAG_DESKTOP, STREAM_TAG_MIC,
     },
 };
@@ -73,6 +75,14 @@ impl FrameChannels {
         Ok(())
     }
 
+    pub(crate) fn subscribe_without_initial(
+        &mut self,
+        label: String,
+        channel: Channel<InvokeResponseBody>,
+    ) {
+        self.subscribers.insert(label, channel);
+    }
+
     pub(crate) fn unsubscribe(&mut self, label: &str, channel_id: Option<u32>) {
         if self
             .subscribers
@@ -124,6 +134,7 @@ impl Drop for MicTask {
 }
 
 struct Snapshot {
+    arrived: Instant,
     bytes: Vec<u8>,
     telemetry: DesktopTelemetry,
     options: DesktopOptions,
@@ -153,6 +164,7 @@ impl Snapshot {
         };
         let bytes = desktop_frame_packet(frame.width, frame.height, kind, payload);
         Self {
+            arrived: Instant::now(),
             telemetry: DesktopTelemetry {
                 latency: LatencyBreakdown::new(frame.capture_ms, frame.encode_ms, network_ms, 0.0),
                 width: frame.width,
@@ -169,6 +181,15 @@ impl Snapshot {
             bytes,
             options: frame.options,
         }
+    }
+
+    fn recovery_bytes(&self, privacy: bool) -> Vec<u8> {
+        if privacy || self.options.privacy_curtain || self.arrived.elapsed() > Duration::from_secs(3)
+            || !matches!(self.bytes[8], 1 | 2)
+        {
+            return desktop_frame_packet(self.telemetry.width, self.telemetry.height, 0, &[]);
+        }
+        self.bytes.clone()
     }
 
     fn visible_bytes(&self, privacy: bool) -> std::borrow::Cow<'_, [u8]> {
@@ -188,10 +209,42 @@ pub(crate) struct DesktopEvent<T> {
     pub value: T,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RemoteCursorEvent {
+    pub css: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_url: Option<String>,
+    pub hotspot_x: u16,
+    pub hotspot_y: u16,
+    pub width: u16,
+    pub height: u16,
+}
+
+impl RemoteCursorEvent {
+    pub(crate) fn from_shape(shape: CursorShape) -> Self {
+        let data_url = if !shape.png.is_empty() && shape.png.len() <= MAX_CURSOR_PNG_BYTES {
+            Some(format!("data:image/png;base64,{}", STANDARD.encode(&shape.png)))
+        } else {
+            None
+        };
+        Self {
+            css: shape.css,
+            data_url,
+            hotspot_x: shape.hotspot_x,
+            hotspot_y: shape.hotspot_y,
+            width: shape.width,
+            height: shape.height,
+        }
+    }
+}
+
 /// Session-local counters. A completed stream write does not imply remote delivery.
 #[derive(Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DesktopInputDiagnostics {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host: Option<DesktopStatus>,
     sent_moves: u64,
     sent_buttons: u64,
     sent_keys: u64,
@@ -308,28 +361,51 @@ impl RemoteDesktop {
         view_only: bool,
     ) -> Result<Self> {
         let route = connection.route.desktop_label();
-        let (mut send, mut recv) = connection.open_stream(STREAM_TAG_DESKTOP, 10).await?;
-        write_frame(&mut send, &ClientDesktopMsg::Start { sharp_444, vdd }).await?;
-        if view_only {
-            write_frame(&mut send, &ClientDesktopMsg::SetViewOnly(true)).await?;
-        }
+        let relay = matches!(connection.route, Route::Relay | Route::TcpRelay);
+        let (mut send, mut recv) = timeout(FRAME_TIMEOUT, async {
+            let (mut send, recv) = connection.open_stream(STREAM_TAG_DESKTOP, 10).await?;
+            write_frame(&mut send, &ClientDesktopMsg::Start { sharp_444, vdd }).await?;
+            if view_only {
+                write_frame(&mut send, &ClientDesktopMsg::SetViewOnly(true)).await?;
+            }
+            if relay {
+                write_frame(&mut send, &ClientDesktopMsg::Ping {
+                    seq: RELAY_FEEDBACK_V1, sent_ms: 0,
+                }).await?;
+            }
+            write_frame(&mut send, &ClientDesktopMsg::Ping {
+                seq: CURSOR_V1, sent_ms: 0,
+            }).await?;
+            Ok::<_, anyhow::Error>((send, recv))
+        }).await.context("打开远端桌面通道超时")??;
         let mut first_displays = Vec::new();
+        let mut host = None;
         let frame = timeout(FRAME_TIMEOUT, async {
             loop {
                 match read_frame::<_, HostDesktopMsg>(&mut recv).await? {
                     HostDesktopMsg::Frame(frame) => break Ok(frame),
                     HostDesktopMsg::Error(error) => bail!("{error}"),
                     HostDesktopMsg::Displays(items) => first_displays = items,
+                    HostDesktopMsg::Status(status) if relay => host = Some(status),
+                    HostDesktopMsg::Status(_) => {}
                     HostDesktopMsg::VirtualDisplayReady(info) => {
                         remember_display(&mut first_displays, info);
                     }
-                    HostDesktopMsg::Clipboard(_) | HostDesktopMsg::Pong { .. } => {}
+                    HostDesktopMsg::Clipboard(_)
+                    | HostDesktopMsg::Pong { .. }
+                    | HostDesktopMsg::Cursor(_) => {}
                 }
             }
         })
         .await
         .context("等待远端桌面画面超时")??;
         let first_frame_at = Instant::now();
+        let mut received_id = frame.frame_id;
+        let (receipt, mut receipts) = watch::channel(0u64);
+        let mut feedback_enabled = host.is_some();
+        if feedback_enabled {
+            receipt.send_replace(received_id);
+        }
         let options = frame.options;
         let mut latency = connection.connection.rtt().as_secs_f32() * 500.0;
         let (latest, frames) = watch::channel(Arc::new(Snapshot::new(frame, route, latency, 1.0)));
@@ -344,7 +420,7 @@ impl RemoteDesktop {
         let target = device_id.clone();
         let session = session_id.clone();
         let input_stats = Arc::new(Mutex::new(DesktopInputDiagnostics {
-            view_only, ..Default::default()
+            host, view_only, ..Default::default()
         }));
         let written = input_stats.clone();
         let (alive, lifetime) = watch::channel(());
@@ -352,23 +428,28 @@ impl RemoteDesktop {
             let _alive = alive;
             let result: Result<()> = tokio::select! {
                 result = async {
-                    let mut pings = time::interval(Duration::from_secs(2));
+                    let mut pings = time::interval(Duration::from_secs(if relay { 1 } else { 2 }));
                     pings.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
                     let mut seq = 0;
                     loop {
                         let next = tokio::select! {
                             biased;
-                            message = queued.recv() => {
-                                let Some(message) = message else { break; };
-                                message
+                            result = receipts.changed() => {
+                                result?;
+                                ClientDesktopMsg::FrameAck(*receipts.borrow_and_update())
                             }
                             _ = pings.tick() => {
                                 seq += 1;
                                 ClientDesktopMsg::Ping { seq, sent_ms: began.elapsed().as_millis() as u64 }
                             }
+                            message = queued.recv() => {
+                                let Some(message) = message else { break; };
+                                message
+                            }
                         };
                         let stopping = matches!(next, ClientDesktopMsg::Stop);
-                        let result = write_frame(&mut send, &next).await;
+                        let result = timeout(Duration::from_secs(4), write_frame(&mut send, &next))
+                            .await.context("桌面控制通道写入超时")?;
                         if matches!(next, ClientDesktopMsg::Input(_) | ClientDesktopMsg::SetViewOnly(_)) {
                             let mut stats = written.lock().unwrap();
                             if result.is_ok() {
@@ -387,9 +468,17 @@ impl RemoteDesktop {
                 result = async {
                     let mut arrivals = VecDeque::from([first_frame_at]);
                     let mut telemetry_at = None;
+                    let mut heartbeat = time::Instant::now();
                     loop {
-                        match read_frame(&mut recv).await? {
+                        // Expiry ends the stream. Never restart a partially read message.
+                        let message = time::timeout_at(heartbeat + Duration::from_secs(12), read_frame(&mut recv))
+                            .await.context("远端桌面心跳超时，请重新连接")??;
+                        match message {
                             HostDesktopMsg::Frame(frame) => {
+                                received_id = frame.frame_id;
+                                if feedback_enabled {
+                                    receipt.send_replace(received_id);
+                                }
                                 let now = Instant::now();
                                 let fps = record_frame(&mut arrivals, now);
                                 let snapshot = Arc::new(Snapshot::new(frame, route, latency, fps));
@@ -411,7 +500,23 @@ impl RemoteDesktop {
                                     desktop_event(&app, &session_id, &target, "desktop-frame-ready", snapshot.telemetry.clone());
                                 }
                             }
-                            HostDesktopMsg::Pong { echo_ms, .. } => {
+                            HostDesktopMsg::Status(status) => {
+                                if relay {
+                                    if !feedback_enabled {
+                                        feedback_enabled = true;
+                                        receipt.send_replace(received_id);
+                                    }
+                                    written.lock().unwrap().host = Some(status);
+                                }
+                            }
+                            HostDesktopMsg::Pong { seq, echo_ms } => {
+                                if matches!(
+                                    seq,
+                                    RELAY_FEEDBACK_V1 | miryn_host::protocol::VIEWPORT_V1 | CURSOR_V1
+                                ) {
+                                    continue;
+                                }
+                                heartbeat = time::Instant::now();
                                 latency = (began.elapsed().as_millis() as u64).saturating_sub(echo_ms) as f32 * 0.5;
                             }
                             HostDesktopMsg::Error(error) => bail!("{error}"),
@@ -432,6 +537,19 @@ impl RemoteDesktop {
                                     }
                                 }
                             }
+                            HostDesktopMsg::Cursor(shape) => {
+                                if let Some(state) = app.try_state::<crate::state::AppState>() {
+                                    if !state.is_locked().await {
+                                        desktop_event(
+                                            &app,
+                                            &session_id,
+                                            &target,
+                                            "remote-cursor",
+                                            RemoteCursorEvent::from_shape(shape),
+                                        );
+                                    }
+                                }
+                            }
                         }
                     }
                 } => result,
@@ -442,8 +560,8 @@ impl RemoteDesktop {
                 desktop_event(&app, &session_id, &target, "desktop-session-ended", error.to_string());
             }
         });
-        let audio_enabled = Arc::new(AtomicBool::new(true));
-        let audio_task = spawn_audio(connection.clone(), lifetime.clone(), audio_enabled.clone());
+        let audio_enabled = Arc::new(AtomicBool::new(!relay));
+        let audio_task = (!relay).then(|| spawn_audio(connection.clone(), lifetime.clone(), audio_enabled.clone()));
         Ok(Self {
             session_id: session,
             input_stats,
@@ -460,7 +578,7 @@ impl RemoteDesktop {
             lifetime,
             audio_enabled,
             resume_audio: false,
-            audio_task: Mutex::new(Some(audio_task)),
+            audio_task: Mutex::new(audio_task),
             mic_task: tokio::sync::Mutex::new(None),
         })
     }
@@ -551,18 +669,33 @@ impl RemoteDesktop {
             .into_owned()
     }
 
+    /// A fallback reader needs a complete image from this session.
+    pub(crate) fn recovery_frame(&self) -> Vec<u8> {
+        let delivery = self.delivery.lock().unwrap();
+        let frame = self.frames.borrow();
+        frame.recovery_bytes(delivery.privacy || self.options.privacy_curtain)
+    }
+
     pub(crate) async fn subscribe_frames(
         &self,
         label: String,
         channel: Channel<InvokeResponseBody>,
+        fresh_only: bool,
     ) -> Result<()> {
         let needs_idr = {
             let mut delivery = self.delivery.lock().unwrap();
             let latest = self.frames.borrow();
-            let bytes = latest.visible_bytes(delivery.privacy).into_owned();
-            let needs_idr = bytes[8] == 4;
-            delivery.channels.subscribe(label, channel, bytes)?;
-            needs_idr
+            let stale = fresh_only && latest.arrived.elapsed() > Duration::from_secs(3);
+            if stale && !delivery.privacy && !latest.options.privacy_curtain {
+                // Do not flash a synthetic black frame on re-subscription; wait for the requested IDR.
+                delivery.channels.subscribe_without_initial(label, channel);
+                true
+            } else {
+                let bytes = latest.visible_bytes(delivery.privacy).into_owned();
+                let needs_idr = bytes[8] == 4;
+                delivery.channels.subscribe(label, channel, bytes)?;
+                needs_idr
+            }
         };
         if needs_idr {
             self.send(ClientDesktopMsg::RequestKeyframe).await?;
@@ -654,6 +787,12 @@ impl RemoteDesktop {
     pub fn set_audio_enabled(&self, enabled: bool) -> bool {
         self.audio_enabled.store(enabled, Ordering::Relaxed);
         let mut task = self.audio_task.lock().unwrap();
+        if !enabled {
+            if let Some(task) = task.take() {
+                task.abort();
+            }
+            return false;
+        }
         if enabled && task.as_ref().is_none_or(|task| task.inner().is_finished()) {
             *task = Some(spawn_audio(
                 self.connection.clone(),
@@ -827,6 +966,7 @@ pub(crate) fn desktop_event<T: Clone + Serialize>(
     if name == "desktop-frame-ready" {
         let _ = app.emit_to("pip", name, &event);
     }
+    let _ = app.emit_to("desktop", name, &event);
     let _ = app.emit_to("main", name, event);
 }
 
@@ -919,6 +1059,24 @@ mod tests {
     }
 
     #[test]
+    fn cursor_event_encodes_custom_png_and_omits_empty_png() {
+        let std_event = RemoteCursorEvent::from_shape(CursorShape::standard("text"));
+        assert_eq!(std_event.css, "text");
+        assert!(std_event.data_url.is_none());
+
+        let custom = RemoteCursorEvent::from_shape(CursorShape {
+            css: "auto".into(),
+            png: vec![137, 80, 78, 71],
+            hotspot_x: 3,
+            hotspot_y: 5,
+            width: 32,
+            height: 32,
+        });
+        assert_eq!(custom.data_url.as_deref(), Some("data:image/png;base64,iVBORw=="));
+        assert_eq!((custom.hotspot_x, custom.hotspot_y), (3, 5));
+    }
+
+    #[test]
     fn frame_rate_counts_all_arrivals_in_the_last_second() {
         let start = Instant::now();
         let mut arrivals = VecDeque::new();
@@ -981,7 +1139,7 @@ mod tests {
         };
         assert_eq!(read(), [10, 0, 0, 0, 20, 0, 0, 0, 0]);
         for (pixels, kind, codec) in pixels {
-            let snapshot = Snapshot::new(
+            let mut snapshot = Snapshot::new(
                 DesktopFrame {
                     frame_id: 1,
                     width: 2560,
@@ -1002,6 +1160,10 @@ mod tests {
                 120.0,
             );
             assert_eq!(snapshot.telemetry.codec, codec);
+            assert_eq!(snapshot.recovery_bytes(false)[8], if kind <= 2 { kind } else { 0 });
+            assert_eq!(snapshot.recovery_bytes(true)[8], 0);
+            snapshot.arrived -= Duration::from_secs(4);
+            assert_eq!(snapshot.recovery_bytes(false)[8], 0);
             assert!(channels.publish(&snapshot.bytes));
             let pushed = read();
             assert_eq!(pushed, snapshot.bytes);

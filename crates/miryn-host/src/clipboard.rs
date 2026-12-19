@@ -157,11 +157,11 @@ mod windows_clipboard {
     }
 
     fn open_clipboard_with_retry() -> Option<ClipboardGuard> {
-        for _ in 0..3 {
+        for _ in 0..10 {
             if unsafe { OpenClipboard(ptr::null_mut()) } != 0 {
                 return Some(ClipboardGuard);
             }
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            std::thread::sleep(std::time::Duration::from_millis(15));
         }
         None
     }

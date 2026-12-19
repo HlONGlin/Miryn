@@ -592,6 +592,7 @@ pub struct AppState {
     saved_devices: Mutex<Vec<SavedDeviceRecord>>,
     pub pty_sessions: Arc<Mutex<HashMap<String, PtyHandle>>>,
     pub desktop: Mutex<Option<ActiveDesktop>>,
+    pub desktop_window_session: Mutex<Option<serde_json::Value>>,
     pub(crate) system_locked: std::sync::atomic::AtomicBool,
     pub(crate) client_lock: ClientLock,
     pub(crate) lock_transition: Mutex<()>,
@@ -706,6 +707,7 @@ impl AppState {
             saved_devices: Mutex::new(saved_devices),
             pty_sessions: Arc::new(Mutex::new(HashMap::new())),
             desktop: Mutex::new(None),
+            desktop_window_session: Mutex::new(None),
             system_locked: Default::default(),
             client_lock: ClientLock::load(data_dir)?,
             lock_transition: Mutex::new(()),
@@ -786,6 +788,10 @@ impl AppState {
             while tasks.join_next().await.is_some() {}
         };
         let host = async {
+            #[cfg(windows)]
+            if crate::service_status::is_control_ready().await {
+                let _ = crate::service_status::set_gui_attached(false).await;
+            }
             if let Some(mut host) = self.host.lock().await.take() {
                 host.task.abort();
                 let _ = (&mut host.task).await;
@@ -843,12 +849,23 @@ impl AppState {
     }
 
     pub async fn host_port(&self) -> Option<u16> {
-        self.host
+        if let Some(port) = self
+            .host
             .lock()
             .await
             .as_ref()
             .filter(|host| !host.task.inner().is_finished())
             .map(|host| host.port)
+        {
+            return Some(port);
+        }
+        #[cfg(windows)]
+        if let Some(status) = crate::service_status::get_status().await {
+            if status.host_running {
+                return status.quic_port;
+            }
+        }
+        None
     }
 
     pub async fn host_auth(&self) -> Option<Arc<RwLock<HostAuthState>>> {
@@ -860,22 +877,167 @@ impl AppState {
             .map(|host| host.host.auth_state())
     }
 
+    pub async fn host_temp_password(&self) -> String {
+        if let Some(auth) = self.host_auth().await {
+            return auth.read().await.temp_password.clone();
+        }
+        #[cfg(windows)]
+        if let Some(status) = crate::service_status::get_status().await {
+            if status.host_running {
+                return status.temp_password;
+            }
+        }
+        String::new()
+    }
+
     pub async fn host_certificate_sha256(&self) -> Option<String> {
-        self.host
+        if let Some(cert) = self
+            .host
             .lock()
             .await
             .as_ref()
             .filter(|host| !host.task.inner().is_finished())
             .map(|host| host.host.certificate_sha256().to_owned())
+        {
+            return Some(cert);
+        }
+        #[cfg(windows)]
+        if let Some(status) = crate::service_status::get_status().await {
+            if status.host_running {
+                return status.cert_sha256;
+            }
+        }
+        None
     }
 
     pub async fn refresh_temp_password(&self) -> Result<String> {
         let running = self.host.lock().await;
-        let host = running
+        if let Some(host) = running
             .as_ref()
             .filter(|host| !host.task.inner().is_finished())
-            .context("被控服务尚未启动")?;
-        Ok(host.host.auth_state().write().await.refresh_temp_password())
+        {
+            return Ok(host.host.auth_state().write().await.refresh_temp_password());
+        }
+        drop(running);
+        #[cfg(windows)]
+        if crate::service_status::is_control_ready().await {
+            return crate::service_status::refresh_temp_password().await;
+        }
+        anyhow::bail!("被控服务尚未启动")
+    }
+
+    #[cfg(windows)]
+    fn build_service_host_config(
+        &self,
+        config: &ConnectionConfig,
+    ) -> miryn_host::service_ipc::ServiceHostConfig {
+        miryn_host::service_ipc::ServiceHostConfig {
+            device_id: self.local_device_id.clone(),
+            device_name: self.local_device.name.clone(),
+            server_url: config.server_url.clone(),
+            api_token: config.api_token.clone(),
+            access_key: config.access_key.clone(),
+            host_enabled: config.host_enabled,
+            lock_on_connect: config.lock_on_connect,
+            recv_dir: Some(
+                self.resolve_file_transfer_dir(config)
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+        }
+    }
+
+    #[cfg(windows)]
+    fn load_or_create_host_identity_json(&self) -> Result<String> {
+        let identity = load_or_create_private(
+            &self.data_dir.join("host-identity.json"),
+            ServerIdentity::generate,
+        )?;
+        Ok(serde_json::to_string(&identity)?)
+    }
+
+    #[cfg(windows)]
+    async fn sync_service_host(&self, config: &ConnectionConfig) -> Result<Option<u16>> {
+        let svc_cfg = self.build_service_host_config(config);
+        let identity_json = self.load_or_create_host_identity_json().ok();
+        let status = crate::service_status::sync_config(svc_cfg, identity_json).await?;
+        let _ = crate::service_status::set_gui_attached(true).await;
+        Ok(status.host_running.then_some(status.quic_port).flatten())
+    }
+
+    #[cfg(windows)]
+    pub async fn watch_service_approvals(&self) {
+        let mut tick = tokio::time::interval(Duration::from_millis(800));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut announced: HashSet<String> = HashSet::new();
+        let mut attached = false;
+        let _: Result<()> = self
+            .until_shutdown(async {
+                loop {
+                    tick.tick().await;
+                    if !crate::service_status::is_control_ready().await {
+                        attached = false;
+                        if !announced.is_empty() {
+                            for id in announced.drain() {
+                                let _ = self.app.emit_to("main", "incoming-connection-resolved", &id);
+                            }
+                        }
+                        continue;
+                    }
+                    let locked = self.is_locked().await;
+                    let want_attached = !locked;
+                    if attached != want_attached {
+                        if crate::service_status::set_gui_attached(want_attached).await.is_ok() {
+                            attached = want_attached;
+                        }
+                    }
+                    if locked {
+                        for id in announced.drain() {
+                            let _ = self.app.emit_to("main", "incoming-connection-resolved", &id);
+                        }
+                        continue;
+                    }
+                    let Ok(pending) = crate::service_status::get_pending_approvals().await else {
+                        continue;
+                    };
+                    let current_ids: HashSet<String> =
+                        pending.iter().map(|r| r.request_id.clone()).collect();
+                    for gone in announced.difference(&current_ids) {
+                        let _ = self
+                            .app
+                            .emit_to("main", "incoming-connection-resolved", gone);
+                    }
+                    for req in pending {
+                        if !announced.contains(&req.request_id) {
+                            if let Some(window) = self.app.get_webview_window("main") {
+                                if !window.is_visible().unwrap_or(false) {
+                                    let _ = window.show();
+                                }
+                                if window.is_minimized().unwrap_or(false) {
+                                    let _ = window.unminimize();
+                                }
+                                if !window.is_focused().unwrap_or(false) {
+                                    let _ = window.request_user_attention(Some(
+                                        tauri::UserAttentionType::Critical,
+                                    ));
+                                }
+                            }
+                            let _ = self.app.emit_to(
+                                "main",
+                                "incoming-connection-request",
+                                crate::approval::ApprovalRequest {
+                                    request_id: req.request_id.clone(),
+                                    caller_device_id: req.caller_device_id,
+                                    caller_name: req.caller_name,
+                                    route_label: req.route_label,
+                                },
+                            );
+                        }
+                    }
+                    announced = current_ids;
+                }
+            })
+            .await;
     }
 
     pub fn caller_name(&self) -> String {
@@ -893,7 +1055,32 @@ impl AppState {
         if *self.shutting_down.borrow() {
             return Ok(());
         }
-        if config.host_enabled
+        #[cfg(windows)]
+        let mut effective_port: Option<u16> = None;
+        #[cfg(windows)]
+        let delegated_to_service = if crate::service_status::is_control_ready().await {
+            if let Some(mut old) = running.take() {
+                old.task.abort();
+                let _ = (&mut old.task).await;
+            }
+            match self.sync_service_host(&config).await {
+                Ok(port) => {
+                    effective_port = port;
+                    true
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "could not sync MirynService; falling back to embedded host");
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        #[cfg(not(windows))]
+        let delegated_to_service = false;
+
+        if !delegated_to_service
+            && config.host_enabled
             && running
                 .as_ref()
                 .is_none_or(|host| host.task.inner().is_finished())
@@ -905,6 +1092,9 @@ impl AppState {
         }
         if config.eco_switches.wireguard {
             let mut tunnel = self.wireguard.lock().await;
+            #[cfg(windows)]
+            let port = effective_port.or_else(|| running.as_ref().map(|host| host.port));
+            #[cfg(not(windows))]
             let port = running.as_ref().map(|host| host.port);
             if let Some(tunnel) = tunnel.as_ref().filter(|guard| guard.is_running()) {
                 tunnel.set_host_port(port);
@@ -1136,12 +1326,23 @@ impl AppState {
     ) -> Result<PublicRoomState> {
         ensure!(!*self.shutting_down.borrow(), "Miryn 正在退出");
         let (port, cert) = {
-            let host = self.host.lock().await;
-            let host = host
-                .as_ref()
-                .filter(|host| !host.task.inner().is_finished())
-                .context("请先开启本机被控")?;
-            (host.port, host.host.certificate_sha256().to_owned())
+            let local = {
+                let host = self.host.lock().await;
+                host.as_ref()
+                    .filter(|host| !host.task.inner().is_finished())
+                    .map(|host| (host.port, host.host.certificate_sha256().to_owned()))
+            };
+            match local {
+                Some(pair) => pair,
+                None => {
+                    let port = self.host_port().await.context("请先开启本机被控")?;
+                    let cert = self
+                        .host_certificate_sha256()
+                        .await
+                        .context("请先开启本机被控")?;
+                    (port, cert)
+                }
+            }
         };
 
         let mut fallback_used = false;
@@ -1609,9 +1810,13 @@ impl AppState {
         let mut next = current.clone();
         next.lock_on_connect = enabled;
         self.save_config(&next)?;
-        *current = next;
+        *current = next.clone();
         if let Some(running) = self.host.lock().await.as_ref() {
             running.host.set_lock_on_connect(enabled);
+        }
+        #[cfg(windows)]
+        if crate::service_status::is_control_ready().await {
+            let _ = self.sync_service_host(&next).await;
         }
         Ok(())
     }
@@ -1622,42 +1827,62 @@ impl AppState {
             if reset {
                 running.host.reset_input_diagnostics();
             }
-            running.host.input_diagnostics()
-        } else {
-            RemoteInputDiagnosticsSnapshot {
-                process_elevated: miryn_media::input::is_process_elevated(),
-                ..Default::default()
-            }
+            return running.host.input_diagnostics();
+        }
+        drop(host);
+        #[cfg(windows)]
+        if let Ok(diag) = crate::service_status::get_input_diagnostics(reset).await {
+            return diag;
+        }
+        RemoteInputDiagnosticsSnapshot {
+            process_elevated: miryn_media::input::is_process_elevated(),
+            ..Default::default()
         }
     }
 
     pub async fn remote_session_lock_status(&self) -> RemoteSessionLockStatus {
-        match self.host.lock().await.as_ref() {
-            Some(running) => running.host.remote_lock_controller().status(),
-            None => RemoteSessionLockStatus::idle(),
+        if let Some(running) = self.host.lock().await.as_ref() {
+            return running.host.remote_lock_controller().status();
         }
+        #[cfg(windows)]
+        if let Some(status) = crate::service_status::get_status().await {
+            return status.remote_lock_status;
+        }
+        RemoteSessionLockStatus::idle()
     }
 
     pub async fn unlock_remote_session(&self) -> Result<()> {
-        let controller = self
+        if let Some(controller) = self
             .host
             .lock()
             .await
             .as_ref()
             .map(|running| running.host.remote_lock_controller())
-            .context("本机远控服务未运行")?;
-        controller.unlock_local()
+        {
+            return controller.unlock_local();
+        }
+        #[cfg(windows)]
+        if crate::service_status::is_control_ready().await {
+            return crate::service_status::unlock_remote_session().await;
+        }
+        anyhow::bail!("本机远控服务未运行")
     }
 
     pub async fn reject_remote_session(&self) -> Result<()> {
-        let controller = self
+        if let Some(controller) = self
             .host
             .lock()
             .await
             .as_ref()
             .map(|running| running.host.remote_lock_controller())
-            .context("本机远控服务未运行")?;
-        controller.reject_session()
+        {
+            return controller.reject_session();
+        }
+        #[cfg(windows)]
+        if crate::service_status::is_control_ready().await {
+            return crate::service_status::reject_remote_session().await;
+        }
+        anyhow::bail!("本机远控服务未运行")
     }
 
     pub async fn set_host_enabled(&self, enabled: bool) -> Result<()> {
@@ -1854,10 +2079,15 @@ impl AppState {
             ..current.clone()
         };
         self.save_config(&next)?;
-        *current = next;
+        *current = next.clone();
         let host = self.host.lock().await;
         if let Some(running) = host.as_ref() {
             running.host.set_recv_dir(target_path).await;
+        }
+        drop(host);
+        #[cfg(windows)]
+        if crate::service_status::is_control_ready().await {
+            let _ = self.sync_service_host(&next).await;
         }
         Ok(self.transfer_dir_info(&current))
     }
@@ -1879,6 +2109,11 @@ impl AppState {
         if let Some(auth) = auth.as_mut() {
             auth.fixed_password = (!password.is_empty()).then(|| password.to_owned());
         }
+        drop(auth);
+        #[cfg(windows)]
+        if crate::service_status::is_control_ready().await {
+            let _ = self.sync_service_host(&next).await;
+        }
         *current = next;
         Ok(())
     }
@@ -1890,6 +2125,23 @@ impl AppState {
     ) -> Result<()> {
         let mut running = self.host.lock().await;
         ensure!(!*self.shutting_down.borrow(), "Miryn 正在退出");
+        #[cfg(windows)]
+        if crate::service_status::is_control_ready().await {
+            if let Some(mut old) = running.take() {
+                old.task.abort();
+                let _ = (&mut old.task).await;
+            }
+            if !next.host_enabled {
+                self.close_public_room().await;
+            }
+            let port = self.sync_service_host(&next).await?;
+            self.save_config(&next)?;
+            *current = next;
+            if let Some(tunnel) = self.wireguard.lock().await.as_ref() {
+                tunnel.set_host_port(port);
+            }
+            return Ok(());
+        }
         let fixed = (!next.access_key.trim().is_empty()).then(|| next.access_key.clone());
         if let Some(host) = running
             .as_ref()
@@ -2479,7 +2731,11 @@ impl AppState {
         self.learn_saved_routes(&lan, &mesh_announcements).await;
         let endpoints = mesh_endpoints(&peers, &health, enabled);
         if let Some(host) = self.host.lock().await.as_ref() {
-            host.host.set_mesh_endpoints(endpoints).await;
+            host.host.set_mesh_endpoints(endpoints.clone()).await;
+        }
+        #[cfg(windows)]
+        if crate::service_status::is_control_ready().await {
+            let _ = crate::service_status::set_mesh_endpoints(endpoints).await;
         }
         *self.node_info.lock().await = node;
 
@@ -2996,7 +3252,14 @@ fn load_device_id(dir: &Path) -> Result<String> {
     use std::io::Write;
     std::fs::create_dir_all(dir)?;
     let path = dir.join("device-id");
-    let id = (100_000_000 + Uuid::new_v4().as_u128() % 900_000_000).to_string();
+    #[cfg(windows)]
+    let fallback_id = crate::service_status::get_status_blocking()
+        .map(|status| status.device_id)
+        .filter(|id| id.len() == 9 && id.bytes().all(|b| b.is_ascii_digit()))
+        .unwrap_or_else(|| (100_000_000 + Uuid::new_v4().as_u128() % 900_000_000).to_string());
+    #[cfg(not(windows))]
+    let fallback_id = (100_000_000 + Uuid::new_v4().as_u128() % 900_000_000).to_string();
+    let id = fallback_id;
     match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)

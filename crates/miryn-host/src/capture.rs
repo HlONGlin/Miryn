@@ -121,6 +121,10 @@ pub struct CapturedFrame {
 pub(crate) struct CaptureVideo {
     pub(crate) target_fps: u32,
     #[cfg(target_os = "windows")]
+    pub(crate) viewport: Option<(u32, u32)>,
+    #[cfg(target_os = "windows")]
+    pub(crate) relay: bool,
+    #[cfg(target_os = "windows")]
     pub(crate) prefer_h264: bool,
     #[cfg(target_os = "windows")]
     pub(crate) force_keyframe: bool,
@@ -157,15 +161,24 @@ impl Capture {
         let dimensions = (config.width, config.height);
         let mock = MockCapturer::new(dimensions.0, dimensions.1);
         #[cfg(target_os = "windows")]
-        let lock_tx = std::sync::Arc::new(tokio::sync::watch::channel(
-            !config.mock && miryn_media::desktop_state::is_desktop_locked(),
-        ).0);
+        let initial_blocked = !config.mock
+            && if config.allow_secure_desktop {
+                !miryn_media::desktop_state::is_input_desktop_accessible()
+            } else {
+                miryn_media::desktop_state::is_desktop_locked()
+            };
+        #[cfg(target_os = "windows")]
+        let lock_tx = std::sync::Arc::new(tokio::sync::watch::channel(initial_blocked).0);
         Self {
             #[cfg(target_os = "windows")]
             native: if config.mock {
                 None
             } else {
-                windows::NativeCapture::new(std::sync::Arc::clone(&lock_tx)).ok()
+                windows::NativeCapture::new(
+                    std::sync::Arc::clone(&lock_tx),
+                    config.allow_secure_desktop,
+                )
+                .ok()
             },
             #[cfg(target_os = "windows")]
             selected_output: None,
@@ -231,8 +244,22 @@ impl Capture {
     }
 
     #[cfg(target_os = "windows")]
+    pub(crate) fn cursor_state(
+        &self,
+    ) -> Option<tokio::sync::watch::Receiver<Option<crate::protocol::CursorShape>>> {
+        self.native
+            .as_ref()
+            .map(windows::NativeCapture::cursor_state)
+    }
+
+    #[cfg(target_os = "windows")]
     pub(crate) fn lock_state(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
         (!self.config.mock).then(|| self.lock_tx.subscribe())
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(crate) fn lock_monitor(&self) -> std::sync::Arc<tokio::sync::watch::Sender<bool>> {
+        self.lock_tx.clone()
     }
 
     pub(crate) fn select_display(
@@ -307,21 +334,35 @@ impl Capture {
                 None
             } else {
                 if self.native.is_none() {
-                    self.native = windows::NativeCapture::new(std::sync::Arc::clone(&self.lock_tx)).ok();
+                    self.native = windows::NativeCapture::new(
+                        std::sync::Arc::clone(&self.lock_tx),
+                        self.config.allow_secure_desktop,
+                    )
+                    .ok();
                     if let Some(native) = &mut self.native {
                         native.select(self.selected_output.clone(), self.resolution);
                     }
                 }
                 if let Some(native) = &mut self.native {
+                    let bounds = if video.relay && video.viewport.is_none() {
+                        let cap = if sharp { (1920, 1080) } else { (1600, 900) };
+                        (self.config.width.min(cap.0), self.config.height.min(cap.1))
+                    } else {
+                        (self.config.width, self.config.height)
+                    };
                     match native
-                        .next(sharp, (self.config.width, self.config.height), video)
+                        .next(sharp, bounds, video)
                         .await
                     {
                         Ok(None) => return Ok(None),
                         Ok(frame) => frame,
                         Err(error) => {
                             tracing::debug!(%error, "Windows capture worker unavailable; restarting");
-                            self.native = windows::NativeCapture::new(std::sync::Arc::clone(&self.lock_tx)).ok();
+                            self.native = windows::NativeCapture::new(
+                                std::sync::Arc::clone(&self.lock_tx),
+                                self.config.allow_secure_desktop,
+                            )
+                            .ok();
                             if let Some(native) = &mut self.native {
                                 native.select(self.selected_output.clone(), self.resolution);
                             }
@@ -515,6 +556,8 @@ impl<'a> From<&'a RawFrame> for PixelSource<'a> {
 
 #[derive(Default)]
 struct JpegScratch {
+    #[cfg(target_os = "windows")]
+    scaled: Vec<u8>,
     rgb: Vec<u8>,
     jpeg: Vec<u8>,
     columns: Vec<usize>,
@@ -662,6 +705,7 @@ mod tests {
             height: 180,
             fps: 30,
             lock_on_connect: false,
+            allow_secure_desktop: false,
             #[cfg(target_os = "linux")]
             display: ":99".into(),
             #[cfg(target_os = "linux")]
@@ -674,6 +718,10 @@ mod tests {
                     false,
                     super::CaptureVideo {
                         target_fps: 30,
+                        #[cfg(target_os = "windows")]
+                        viewport: None,
+                        #[cfg(target_os = "windows")]
+                        relay: true,
                         #[cfg(target_os = "windows")]
                         prefer_h264: false,
                         #[cfg(target_os = "windows")]

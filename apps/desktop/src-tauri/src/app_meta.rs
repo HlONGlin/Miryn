@@ -171,11 +171,12 @@ fn read_autostart_status() -> Result<AutostartStatus> {
         .output()
         .context("查询 Windows 开机自启注册表失败")?;
     let enabled = output.status.success();
-    let detail = if enabled {
-        "已写入当前用户开机启动项，开机后将静默驻留系统托盘".to_owned()
+    let startup = if enabled {
+        "登录后自动启动托盘界面"
     } else {
-        "开启后开机自动静默启动到系统托盘，随时准备接收远程连接".to_owned()
+        "登录后需手动启动托盘界面"
     };
+    let detail = format!("{}。{}。", crate::service_status::description(), startup);
     Ok(AutostartStatus {
         supported: true,
         enabled,

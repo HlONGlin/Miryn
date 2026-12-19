@@ -13,6 +13,37 @@
 .rd-desktop-canvas[data-private="true"] .live-canvas { visibility: hidden; }
 .live-canvas[tabindex] { touch-action: none; }
 
+.desktop-win-shell { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+.desktop-win-shell > #view-desktop { flex: 1; min-height: 0; }
+.desktop-win-shell:has(.rd-stage[data-zoom="fullscreen"]) .desktop-win-titlebar { display: none; }
+.desktop-win-titlebar, .desktop-popout-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  background: var(--bg-card);
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 12px;
+  flex-shrink: 0;
+}
+.desktop-win-titlebar { height: 34px; padding-left: 12px; user-select: none; }
+.desktop-win-meta { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; height: 100%; }
+.desktop-win-meta > * { pointer-events: none; flex-shrink: 0; }
+.desktop-win-meta strong, .desktop-popout-banner span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  flex-shrink: 1;
+}
+.desktop-win-meta span { padding: 2px 6px; border-radius: 5px; background: var(--bg-subtle); color: var(--text-secondary); }
+.desktop-win-controls { display: flex; height: 100%; }
+.desktop-win-btn { display: grid; place-items: center; min-width: 42px; padding: 0 12px; font-size: inherit; }
+.desktop-win-btn:hover { background: var(--bg-card-hover); }
+.desktop-win-btn.close:hover { background: #c42b1c; color: white; }
+.desktop-popout-banner { padding: 8px 20px; }
+.desktop-popout-banner span { flex: 1; }
+.desktop-popout-banner .btn { flex-shrink: 0; }
+
+
 * {
   box-sizing: border-box;
   margin: 0;
@@ -2755,7 +2786,7 @@ button:active:not(:disabled) {
   pointer-events: none;
   transform: translate(-50%, -50%);
 }
-.rd-stage[data-live="true"] .rd-workspace-center { overflow: hidden; }
+.rd-stage[data-live="true"]:not([data-zoom="actual"]) .rd-workspace-center { overflow: hidden; }
 .app-shell[data-android="true"] {
   padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
   height: 100dvh;

@@ -4,6 +4,71 @@ use miryn_proto::InputEvent;
 
 use crate::{capture::DisplayRegion, config::CaptureConfig};
 
+// Keep Windows input on one thread per session, separate from QUIC workers.
+// Only one request is outstanding. Never replay a button, wheel or key event.
+#[cfg(windows)]
+type InputJob = (InputEvent, tokio::sync::oneshot::Sender<Result<InjectOutcome>>);
+
+#[cfg(windows)]
+#[derive(Default)]
+struct WindowsInput {
+    tx: Option<std::sync::mpsc::Sender<InputJob>>,
+    last_restart: Option<std::time::Instant>,
+    allow_secure_desktop: bool,
+    sas_handler: Option<miryn_media::input::SasHandler>,
+}
+
+#[cfg(windows)]
+impl WindowsInput {
+    fn new(allow_secure_desktop: bool, sas_handler: Option<miryn_media::input::SasHandler>) -> Self {
+        Self {
+            tx: None,
+            last_restart: None,
+            allow_secure_desktop,
+            sas_handler,
+        }
+    }
+
+    async fn submit(&mut self, event: InputEvent) -> Result<InjectOutcome> {
+        if self.tx.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel::<InputJob>();
+            let allow_secure = self.allow_secure_desktop;
+            let sas_handler = self.sas_handler.clone();
+            std::thread::Builder::new().name("miryn-input".into()).spawn(move || {
+                let injector = if allow_secure {
+                    miryn_media::input::SendInputInjector::with_secure_desktop(sas_handler)
+                } else {
+                    miryn_media::input::SendInputInjector::default()
+                };
+                for (event, reply) in rx {
+                    if !reply.is_closed() {
+                        let _ = reply.send(injector.inject_checked(&event));
+                    }
+                }
+            })?;
+            self.tx = Some(tx);
+        }
+        let (reply, result) = tokio::sync::oneshot::channel();
+        if self.tx.as_ref().unwrap().send((event, reply)).is_err() {
+            self.tx = None;
+            anyhow::bail!("Windows input worker stopped");
+        }
+        result.await?
+    }
+
+    async fn inject(&mut self, event: InputEvent) -> Result<InjectOutcome> {
+        let outcome = self.submit(event.clone()).await;
+        if outcome.is_err() && matches!(event, InputEvent::MouseMove { .. })
+            && self.last_restart.is_none_or(|at| at.elapsed().as_secs() >= 3)
+        {
+            self.last_restart = Some(std::time::Instant::now());
+            self.tx = None;
+            return self.submit(event).await;
+        }
+        outcome
+    }
+}
+
 pub(crate) struct DesktopInput {
     config: CaptureConfig,
     display: DisplayRegion,
@@ -16,11 +81,17 @@ pub(crate) struct DesktopInput {
     #[cfg(target_os = "android")]
     pointer: (i32, i32),
     #[cfg(target_os = "windows")]
-    windows: miryn_media::input::SendInputInjector,
+    windows: WindowsInput,
 }
 
 impl DesktopInput {
-    pub(crate) fn new(config: CaptureConfig, display: DisplayRegion) -> Self {
+    pub(crate) fn new(
+        config: CaptureConfig,
+        display: DisplayRegion,
+        #[cfg(target_os = "windows")] sas_handler: Option<miryn_media::input::SasHandler>,
+    ) -> Self {
+        #[cfg(target_os = "windows")]
+        let allow_secure = config.allow_secure_desktop;
         Self {
             config,
             display,
@@ -33,7 +104,7 @@ impl DesktopInput {
             #[cfg(target_os = "android")]
             pointer: (32768, 32768),
             #[cfg(target_os = "windows")]
-            windows: Default::default(),
+            windows: WindowsInput::new(allow_secure, sas_handler),
         }
     }
 
@@ -51,16 +122,16 @@ impl DesktopInput {
         }
         #[cfg(target_os = "windows")]
         {
-            if miryn_media::desktop_state::is_desktop_locked() {
+            if !self.config.allow_secure_desktop && miryn_media::desktop_state::is_desktop_locked() {
                 return Ok(InjectOutcome::SkippedLocked);
             }
             if self.display.output.is_some() {
                 if let InputEvent::MouseMove { x, y, normalized } = *event {
                     let (x, y) = self.display.pointer_position(x, y, normalized);
-                    return self.windows.move_cursor_to_checked(x, y);
+                    return self.windows.inject(InputEvent::MouseMove { x, y, normalized: false }).await;
                 }
             }
-            self.windows.inject_checked(event)
+            self.windows.inject(event.clone()).await
         }
         #[cfg(target_os = "android")]
         {

@@ -2,6 +2,8 @@ import { Channel, invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import samples from './previewDevices.json';
+import type { RemoteCursor } from './remoteCursor';
+export type { RemoteCursor };
 
 export type Chrome = 'windows' | 'linux';
 export type Platform = 'windows' | 'linux_x11' | 'linux_wayland' | 'linux_headless';
@@ -284,7 +286,24 @@ function subscribe<T>(name: string, callback: (event: T) => void): Promise<() =>
   return Promise.resolve(() => previewTerminal.removeEventListener(name, listener));
 }
 
+export interface DesktopWindowSession {
+  sessionId: string;
+  device: Device;
+  telemetry: Telemetry;
+  options: DesktopOptions;
+  viewOnly: boolean;
+}
 export interface DesktopInputDiagnostics {
+  host?: {
+    osLocked: boolean;
+    sessionLocked: boolean;
+    privacy: boolean;
+    viewOnly: boolean;
+    received: number;
+    injected: number;
+    blocked: number;
+    failed: number;
+  } | null;
   sentMoves: number;
   sentButtons: number;
   sentKeys: number;
@@ -504,8 +523,10 @@ export const bridge = {
     if (!previewDesktop) throw Error('桌面会话未启动');
     return telemetry(previewDesktop.device, previewDesktop.options);
   },
-  desktopFrame(deviceId: string): Promise<ArrayBuffer> { return invoke('get_desktop_frame', { deviceId }); },
-  async subscribeDesktopFrames(deviceId: string, onFrame: (buffer: ArrayBuffer) => void): Promise<() => void> {
+  desktopFrame(deviceId: string, sessionId?: string): Promise<ArrayBuffer> {
+    return invoke('get_desktop_frame', { deviceId, sessionId });
+  },
+  async subscribeDesktopFrames(deviceId: string, onFrame: (buffer: ArrayBuffer) => void, freshOnly = false): Promise<() => void> {
     if (!isNative) return () => {};
     let active = true;
     const channel = new Channel<ArrayBuffer>();
@@ -518,14 +539,14 @@ export const bridge = {
         onFrame(view.buffer.slice(view.byteOffset, view.byteOffset + view.byteLength) as ArrayBuffer);
       }
     };
-    await invoke('subscribe_desktop_frames', { deviceId, onFrame: channel });
+    await invoke('subscribe_desktop_frames', { deviceId, onFrame: channel, freshOnly });
     return () => {
       active = false;
       void invoke('unsubscribe_desktop_frames', { channelId: channel.id }).catch(() => {});
     };
   },
-  async setDesktopCodec(deviceId: string, preferH264: boolean, targetFps: number): Promise<void> {
-    if (isNative) return invoke('set_desktop_codec', { deviceId, preferH264, targetFps });
+  async setDesktopCodec(deviceId: string, preferH264: boolean, targetFps: number, viewport?: [number, number]): Promise<void> {
+    if (isNative) return invoke('set_desktop_codec', { deviceId, preferH264, targetFps, viewport });
   },
   async requestDesktopKeyframe(deviceId: string): Promise<void> {
     if (isNative) return invoke('request_desktop_keyframe', { deviceId });
@@ -533,6 +554,7 @@ export const bridge = {
   frameReady: (callback: (event: DesktopEvent<Telemetry>) => void) => subscribe('desktop-frame-ready', callback),
   desktopEnded: (callback: (event: DesktopEvent<string>) => void) => subscribe('desktop-session-ended', callback),
   remoteClipboard: (callback: (event: DesktopEvent<string>) => void) => subscribe('remote-clipboard', callback),
+  remoteCursor: (callback: (event: DesktopEvent<RemoteCursor>) => void) => subscribe('remote-cursor', callback),
   remoteDisplays: (callback: (event: DesktopEvent<RemoteDisplay[]>) => void) => subscribe('remote-displays', callback),
   getDisplays(deviceId: string): Promise<RemoteDisplay[]> { return invoke('get_remote_displays', { deviceId }); },
   selectDisplay(deviceId: string, index: number): Promise<void> { return invoke('select_remote_display', { deviceId, index }); },
@@ -614,6 +636,26 @@ export const bridge = {
   async closePipWindow(): Promise<void> {
     if (isNative) return invoke('close_pip_window');
   },
+  async openDesktopWindow(session: DesktopWindowSession): Promise<void> {
+    if (isNative) return invoke('open_desktop_window', { session });
+  },
+  async closeDesktopWindow(): Promise<void> {
+    if (isNative) return invoke('close_desktop_window');
+  },
+  async focusDesktopWindow(): Promise<void> {
+    if (isNative) return invoke('focus_desktop_window');
+  },
+  async focusMainWindow(): Promise<void> {
+    if (isNative) return invoke('focus_main_window');
+  },
+  async getDesktopWindowSession(): Promise<DesktopWindowSession | null> {
+    if (isNative) return invoke('get_desktop_window_session');
+    return null;
+  },
+  desktopWindowSessionChanged: (callback: (session: DesktopWindowSession) => void) =>
+    subscribe('desktop-window-session-changed', callback),
+  desktopWindowClosed: (callback: (sessionId: string) => void) =>
+    subscribe('desktop-window-closed', callback),
   async setAudioEnabled(deviceId: string, enabled: boolean): Promise<boolean> {
     if (isNative) return invoke('set_audio_enabled', { deviceId, enabled });
     return enabled;

@@ -18,6 +18,60 @@ pub const STREAM_TAG_AUDIO: u8 = 0x06;
 pub const STREAM_TAG_TUNNEL: u8 = 0x07;
 pub const STREAM_TAG_MIC: u8 = 0x08;
 
+/// A legacy host echoes this reserved Ping as a normal Pong. Only peers that
+/// explicitly negotiate feedback may exchange the appended variants below.
+pub const RELAY_FEEDBACK_V1: u64 = u64::from_be_bytes(*b"MRYNACK1");
+
+/// Optional physical viewport in device pixels packed in Ping.sent_ms.
+/// Legacy hosts return a Pong which the viewer excludes from RTT measurements.
+pub const VIEWPORT_V1: u64 = u64::from_be_bytes(*b"MRYNVP01");
+
+/// Opt-in negotiation for dynamic remote cursor shape updates (`HostDesktopMsg::Cursor`).
+/// Legacy hosts echo this reserved Ping as a normal Pong, which the viewer ignores.
+pub const CURSOR_V1: u64 = u64::from_be_bytes(*b"MRYNCRS1");
+
+/// Maximum custom cursor PNG payload accepted on the wire (64 KiB).
+pub const MAX_CURSOR_PNG_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CursorShape {
+    /// Standard CSS cursor keyword (e.g. `"default"`, `"text"`, `"pointer"`, `"ew-resize"`, `"none"`).
+    pub css: String,
+    /// Optional PNG image bytes for custom application cursors; empty for standard system cursors.
+    pub png: Vec<u8>,
+    pub hotspot_x: u16,
+    pub hotspot_y: u16,
+    pub width: u16,
+    pub height: u16,
+}
+
+impl CursorShape {
+    pub fn standard(css: impl Into<String>) -> Self {
+        Self {
+            css: css.into(),
+            png: Vec::new(),
+            hotspot_x: 0,
+            hotspot_y: 0,
+            width: 0,
+            height: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopStatus {
+    pub os_locked: bool,
+    pub session_locked: bool,
+    pub view_only: bool,
+    pub privacy: bool,
+    pub received: u64,
+    pub injected: u64,
+    pub blocked: u64,
+    pub failed: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DisplayInfo {
     pub index: u32,
@@ -67,6 +121,8 @@ pub enum ClientDesktopMsg {
         target_fps: u32,
     },
     RequestKeyframe,
+    /// Cumulative acknowledgement of complete frames, never partial reads.
+    FrameAck(u64),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -112,6 +168,22 @@ mod video_tests {
         ));
         let bytes = bincode::serialize(&ClientDesktopMsg::RequestKeyframe)?;
         check_tag(&bytes, 13);
+        check_tag(&bincode::serialize(&ClientDesktopMsg::FrameAck(7))?, 14);
+        check_tag(&bincode::serialize(&HostDesktopMsg::Status(DesktopStatus::default()))?, 6);
+        let cursor = CursorShape {
+            css: "text".into(),
+            png: vec![137, 80, 78, 71],
+            hotspot_x: 4,
+            hotspot_y: 8,
+            width: 32,
+            height: 32,
+        };
+        let cursor_bytes = bincode::serialize(&HostDesktopMsg::Cursor(cursor.clone()))?;
+        check_tag(&cursor_bytes, 7);
+        assert!(matches!(
+            bincode::deserialize::<HostDesktopMsg>(&cursor_bytes)?,
+            HostDesktopMsg::Cursor(decoded) if decoded == cursor
+        ));
         assert!(matches!(
             bincode::deserialize::<ClientDesktopMsg>(&bytes)?,
             ClientDesktopMsg::RequestKeyframe
@@ -158,6 +230,9 @@ pub enum HostDesktopMsg {
     Clipboard(String),
     Displays(Vec<DisplayInfo>),
     VirtualDisplayReady(DisplayInfo),
+    Status(DesktopStatus),
+    /// Dynamic remote cursor shape update, only emitted when client negotiated `CURSOR_V1`.
+    Cursor(CursorShape),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
