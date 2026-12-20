@@ -81,7 +81,7 @@ export interface MeshEcosystemDiag {
   peerCount: number; mirynPeerCount: number; statusText: string; hint: string;
 }
 export const defaultEasyTierPeer = '';
-export type BridgeMode = 'auto' | 'lan_direct' | 'ip_direct' | 'easytier_ephemeral' | 'easytier_public_room' | 'iroh_p2p' | MeshKind | 'server_relay';
+export type BridgeMode = 'auto' | 'lan_direct' | 'ip_direct' | 'easytier_ephemeral' | 'easytier_public_room' | 'iroh_p2p' | MeshKind | 'server_relay' | 'tcp_relay_only';
 type DirectTarget =
   | { kind: 'socket'; address: string; link: 'lan' | 'ip' | 'ipv6' | 'virtual_ip' | { mesh: string }; fingerprint: string }
   | { kind: 'wire_guard'; address: string; fingerprint: string }
@@ -476,7 +476,8 @@ export const bridge = {
         option('tailscale', 'Tailscale 虚拟网直连'), option('zerotier', 'ZeroTier 虚拟网直连', '双方未加入同一 ZeroTier 网络'),
         option('netbird', 'NetBird 虚拟网直连', '双方未加入同一 NetBird 网络'),
         option('wireguard', 'WireGuard 虚拟网直连', '双方未配置可匹配的 WireGuard 端点'),
-        option('server_relay', '公网 QUIC 中继'),
+        option('server_relay', '公网中继 · UDP / TCP 自动选择'),
+        option('tcp_relay_only', '仅 TCP 中继'),
       ],
     };
   },
@@ -552,6 +553,7 @@ export const bridge = {
     if (isNative) return invoke('request_desktop_keyframe', { deviceId });
   },
   frameReady: (callback: (event: DesktopEvent<Telemetry>) => void) => subscribe('desktop-frame-ready', callback),
+  desktopSwitching: (callback: (event: DesktopEvent<boolean>) => void) => subscribe('desktop-switching', callback),
   desktopEnded: (callback: (event: DesktopEvent<string>) => void) => subscribe('desktop-session-ended', callback),
   remoteClipboard: (callback: (event: DesktopEvent<string>) => void) => subscribe('remote-clipboard', callback),
   remoteCursor: (callback: (event: DesktopEvent<RemoteCursor>) => void) => subscribe('remote-cursor', callback),

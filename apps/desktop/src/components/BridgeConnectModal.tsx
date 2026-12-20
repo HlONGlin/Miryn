@@ -155,7 +155,7 @@ function ConnectForm({ prompt }: { prompt: BridgePrompt }) {
             </div>
             <div className="setting-desc">
               {mode === 'auto'
-                ? '自动竞速：局域网/公网直连 → 虚拟网直连 → 公网中继兜底，无需手动切换'
+                ? '自动竞速：局域网/公网直连 → 虚拟网直连 → 公网中继自动选择 UDP 或 TCP'
                 : (option?.reason ?? '已手动指定此连接线路')}
             </div>
           </div>

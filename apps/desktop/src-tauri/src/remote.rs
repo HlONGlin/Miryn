@@ -326,7 +326,35 @@ impl InputSender {
     }
 }
 
+struct Standby(tokio::task::JoinHandle<Result<RemoteConnection>>);
+
+impl Drop for Standby {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn backup_mode(route: Route) -> Option<miryn_host::connection::BridgeMode> {
+    use miryn_host::connection::BridgeMode;
+    match route {
+        Route::Relay => Some(BridgeMode::TcpRelayOnly),
+        Route::TcpRelay => Some(BridgeMode::UdpRelayOnly),
+        _ => None,
+    }
+}
+
+fn timed_out(error: &anyhow::Error) -> bool {
+    error.is::<time::error::Elapsed>()
+        || matches!(error.downcast_ref::<quinn::ConnectionError>(), Some(quinn::ConnectionError::TimedOut))
+        || error.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
+}
+
+fn can_switch(status: Option<DesktopStatus>, options: DesktopOptions) -> bool {
+    !options.privacy_curtain && status.is_some_and(|s| !s.os_locked && !s.session_locked && !s.privacy)
+}
+
 pub struct RemoteDesktop {
+    standby: Option<Standby>,
     pub session_id: String,
     input_stats: Arc<Mutex<DesktopInputDiagnostics>>,
     pub device_id: String,
@@ -347,6 +375,24 @@ pub struct RemoteDesktop {
 }
 
 impl RemoteDesktop {
+    pub(crate) fn prepare_standby(&mut self, app: AppHandle, plan: Option<crate::bridge::RelayPlan>) {
+        let (Some(plan), Some(mode)) = (plan, backup_mode(self.connection.route)) else { return };
+        let target = self.device_id.clone();
+        let diagnostics = self.input_stats.clone();
+        let options = self.options;
+        self.standby = Some(Standby(tokio::spawn(async move {
+            // Wait for the primary's first policy report before opening any spare.
+            timeout(Duration::from_secs(3), async {
+                while diagnostics.lock().unwrap().host.is_none() {
+                    time::sleep(Duration::from_millis(50)).await;
+                }
+            }).await?;
+            ensure!(can_switch(diagnostics.lock().unwrap().host, options), "当前桌面状态不允许切换");
+            let state = app.state::<crate::state::AppState>();
+            timeout(Duration::from_secs(17), plan.prepare(&state, &target, mode)).await?
+        })));
+    }
+
     pub(crate) fn is_finished(&self) -> bool {
         self.task.inner().is_finished()
     }
@@ -361,6 +407,7 @@ impl RemoteDesktop {
         view_only: bool,
     ) -> Result<Self> {
         let route = connection.route.desktop_label();
+        let udp_relay = connection.route == Route::Relay;
         let relay = matches!(connection.route, Route::Relay | Route::TcpRelay);
         let (mut send, mut recv) = timeout(FRAME_TIMEOUT, async {
             let (mut send, recv) = connection.open_stream(STREAM_TAG_DESKTOP, 10).await?;
@@ -377,7 +424,12 @@ impl RemoteDesktop {
                 seq: CURSOR_V1, sent_ms: 0,
             }).await?;
             Ok::<_, anyhow::Error>((send, recv))
-        }).await.context("打开远端桌面通道超时")??;
+        }).await.with_context(|| {
+            if udp_relay {
+                miryn_host::connection::note_udp_relay_timeout(&device_id);
+                "UDP 中继打开桌面超时，重新连接将优先尝试 TCP 中继"
+            } else { "打开远端桌面通道超时" }
+        })??;
         let mut first_displays = Vec::new();
         let mut host = None;
         let frame = timeout(FRAME_TIMEOUT, async {
@@ -398,7 +450,12 @@ impl RemoteDesktop {
             }
         })
         .await
-        .context("等待远端桌面画面超时")??;
+        .with_context(|| {
+            if udp_relay {
+                miryn_host::connection::note_udp_relay_timeout(&device_id);
+                "UDP 中继首帧超时，重新连接将优先尝试 TCP 中继"
+            } else { "等待远端桌面画面超时" }
+        })??;
         let first_frame_at = Instant::now();
         let mut received_id = frame.frame_id;
         let (receipt, mut receipts) = watch::channel(0u64);
@@ -424,6 +481,7 @@ impl RemoteDesktop {
         }));
         let written = input_stats.clone();
         let (alive, lifetime) = watch::channel(());
+        let owner = commands.downgrade();
         let task = tauri::async_runtime::spawn(async move {
             let _alive = alive;
             let result: Result<()> = tokio::select! {
@@ -449,7 +507,12 @@ impl RemoteDesktop {
                         };
                         let stopping = matches!(next, ClientDesktopMsg::Stop);
                         let result = timeout(Duration::from_secs(4), write_frame(&mut send, &next))
-                            .await.context("桌面控制通道写入超时")?;
+                            .await.with_context(|| {
+                                if udp_relay {
+                                    miryn_host::connection::note_udp_relay_timeout(&target);
+                                    "UDP 中继写入超时，重新连接将优先尝试 TCP 中继"
+                                } else { "桌面控制通道写入超时" }
+                            })?;
                         if matches!(next, ClientDesktopMsg::Input(_) | ClientDesktopMsg::SetViewOnly(_)) {
                             let mut stats = written.lock().unwrap();
                             if result.is_ok() {
@@ -471,8 +534,13 @@ impl RemoteDesktop {
                     let mut heartbeat = time::Instant::now();
                     loop {
                         // Expiry ends the stream. Never restart a partially read message.
-                        let message = time::timeout_at(heartbeat + Duration::from_secs(12), read_frame(&mut recv))
-                            .await.context("远端桌面心跳超时，请重新连接")??;
+                        let message = time::timeout_at(heartbeat + Duration::from_secs(if relay { 6 } else { 12 }), read_frame(&mut recv))
+                            .await.with_context(|| {
+                                if udp_relay {
+                                    miryn_host::connection::note_udp_relay_timeout(&target);
+                                    "UDP 中继心跳超时，重新连接将优先尝试 TCP 中继"
+                                } else { "远端桌面心跳超时，请重新连接" }
+                            })??;
                         match message {
                             HostDesktopMsg::Frame(frame) => {
                                 received_id = frame.frame_id;
@@ -556,6 +624,15 @@ impl RemoteDesktop {
             };
             ready_reply.lock().unwrap().take();
             if let Err(error) = result {
+                // Retire the entire old input queue. Never replay input across transports.
+                drop(queued);
+                if relay && timed_out(&error) {
+                    if let Some(owner) = owner.upgrade() {
+                        if switch_path(&app, &session_id, &target, &owner).await {
+                            return;
+                        }
+                    }
+                }
                 tracing::debug!(%error, "remote desktop stream ended");
                 desktop_event(&app, &session_id, &target, "desktop-session-ended", error.to_string());
             }
@@ -563,6 +640,7 @@ impl RemoteDesktop {
         let audio_enabled = Arc::new(AtomicBool::new(!relay));
         let audio_task = (!relay).then(|| spawn_audio(connection.clone(), lifetime.clone(), audio_enabled.clone()));
         Ok(Self {
+            standby: None,
             session_id: session,
             input_stats,
             device_id,
@@ -716,6 +794,7 @@ impl RemoteDesktop {
     }
 
     pub async fn options(&mut self, options: DesktopOptions) -> Result<DesktopTelemetry> {
+        if options.privacy_curtain { self.standby.take(); }
         {
             let mut delivery = self.delivery.lock().unwrap();
             if options.privacy_curtain && !delivery.privacy {
@@ -747,6 +826,7 @@ impl RemoteDesktop {
     }
 
     pub(crate) async fn pause_for_lock(&mut self) {
+        self.standby.take();
         self.resume_audio |= self.audio_enabled.swap(false, Ordering::Relaxed);
         if let Some(task) = self.audio_task.get_mut().unwrap().take() {
             task.abort();
@@ -844,6 +924,7 @@ impl RemoteDesktop {
     }
 
     pub async fn stop(&mut self) {
+        self.standby.take();
         if let Some(mic) = self.mic_task.get_mut().take() {
             mic.stop().await;
         }
@@ -857,6 +938,71 @@ impl RemoteDesktop {
             task.abort();
         }
     }
+}
+
+// The current session task owns this future. Closing that session cancels the
+// handoff, even while waiting for the peer to release the old desktop stream.
+fn switch_path<'a>(
+    app: &'a AppHandle, session: &'a str, target: &'a str,
+    owner: &'a mpsc::Sender<ClientDesktopMsg>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+    Box::pin(async move {
+        use crate::state::{ActiveDesktop, AppState};
+        let state = app.state::<AppState>();
+        if state.is_locked().await { return false; }
+        let (mut standby, options, view_only, audio_enabled) = {
+            let mut active = state.desktop.lock().await;
+            let Some(ActiveDesktop::Remote(old)) = active.as_mut() else { return false };
+            if !owner.same_channel(&old.commands) ||
+                !can_switch(old.input_diagnostics().host, old.options) { return false; }
+            let Some(standby) = old.standby.take() else { return false };
+            old.connection.close();
+            (standby, old.options, old.view_only, old.audio_enabled.load(Ordering::Relaxed))
+        };
+        desktop_event(app, session, target, "desktop-switching", true);
+        let Ok(Ok(Ok(conn))) = timeout(Duration::from_secs(4), &mut standby.0).await else {
+            return false;
+        };
+        if conn.connection.close_reason().is_some() || state.is_locked().await { return false; }
+        let start = async {
+            loop {
+                let result = RemoteDesktop::start(
+                    app.clone(), conn.clone(), session.to_owned(), target.to_owned(),
+                    options.sharp_444, options.vdd, view_only,
+                ).await;
+                match result {
+                    Err(err) if err.to_string() == "远端桌面已有活动会话" => {
+                        time::sleep(Duration::from_millis(300)).await;
+                        if state.is_locked().await { bail!("桌面已锁定"); }
+                    }
+                    result => return result,
+                }
+            }
+        };
+        let Ok(Ok(next)) = timeout(Duration::from_secs(12), start).await else { return false };
+        // The first frame can overtake the status reply on a fresh stream.
+        if timeout(Duration::from_secs(2), async {
+            while next.input_diagnostics().host.is_none() && !next.is_finished() {
+                time::sleep(Duration::from_millis(30)).await;
+            }
+        }).await.is_err() { return false; }
+        let mut active = state.desktop.lock().await;
+        let Some(ActiveDesktop::Remote(old)) = active.as_mut() else { return false };
+        if state.is_locked().await || !owner.same_channel(&old.commands)
+            || old.options != options || next.is_finished()
+            || !can_switch(next.input_diagnostics().host, next.options) { return false; }
+        {
+            let mut delivery = next.delivery.lock().unwrap();
+            delivery.channels = std::mem::take(&mut old.delivery.lock().unwrap().channels);
+            let frame = next.frames.borrow();
+            let bytes = frame.visible_bytes(delivery.privacy);
+            delivery.channels.publish(&bytes);
+        }
+        *old = next;
+        if audio_enabled { old.set_audio_enabled(true); }
+        desktop_event(app, session, target, "desktop-switching", false);
+        true
+    })
 }
 
 impl Drop for RemoteDesktop {
@@ -973,6 +1119,27 @@ pub(crate) fn desktop_event<T: Clone + Serialize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handoff_never_overrides_lock_privacy_or_peer_disconnect() {
+        use miryn_host::connection::BridgeMode;
+        assert_eq!(backup_mode(Route::Relay), Some(BridgeMode::TcpRelayOnly));
+        assert_eq!(backup_mode(Route::TcpRelay), Some(BridgeMode::UdpRelayOnly));
+        assert!(backup_mode(Route::Direct).is_none());
+        let mut opts = DesktopOptions { vdd: false, sharp_444: true, privacy_curtain: false };
+        assert!(!can_switch(None, opts));
+        let mut status = DesktopStatus::default();
+        assert!(can_switch(Some(status), opts));
+        status.session_locked = true;
+        assert!(!can_switch(Some(status), opts));
+        status.session_locked = false;
+        status.os_locked = true;
+        assert!(!can_switch(Some(status), opts));
+        opts.privacy_curtain = true;
+        assert!(!can_switch(Some(DesktopStatus::default()), opts));
+        assert!(!timed_out(&anyhow::anyhow!("peer stopped")));
+        assert!(timed_out(&anyhow::Error::new(quinn::ConnectionError::TimedOut)));
+    }
 
     #[tokio::test]
     async fn input_counts_writes_not_enqueues_and_retains_no_content() {

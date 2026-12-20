@@ -163,6 +163,8 @@ pub enum BridgeMode {
     EasyTierEphemeral,
     Mesh(MeshKind),
     ServerRelay,
+    TcpRelayOnly,
+    UdpRelayOnly,
 }
 
 #[derive(Clone)]
@@ -308,23 +310,12 @@ async fn connect_with_bridge_and_meshes_inner(
         client: client_id,
         target,
     };
-    if params.mode == BridgeMode::ServerRelay {
-        return match control.relay_transport().await {
-            Ok((conn, id)) => {
-                authenticate(conn, client_id, target, &params.auth, Some(&id), None).await
-            }
-            Err(udp_err) => {
-                if let Ok(pin) =
-                    registered_fingerprint(params.http, &server, target, params.api_token).await
-                {
-                    if let Ok(conn) = control.tcp_relay_transport(pin).await {
-                        return authenticate(conn, client_id, target, &params.auth, None, None)
-                            .await;
-                    }
-                }
-                Err(udp_err)
-            }
-        };
+    if params.mode == BridgeMode::UdpRelayOnly {
+        let (conn, id) = control.relay_transport().await?;
+        return authenticate(conn, client_id, target, &params.auth, Some(&id), None).await;
+    }
+    if matches!(params.mode, BridgeMode::ServerRelay | BridgeMode::TcpRelayOnly) {
+        return control.connect_relay_route(&params.auth, params.mode == BridgeMode::TcpRelayOnly).await;
     }
     let device: DeviceRecord = control.get(&format!("/api/v1/devices/{target}")).await?;
     ensure!(device.device_id == *target, "节点返回了其他设备的记录");
@@ -333,7 +324,7 @@ async fn connect_with_bridge_and_meshes_inner(
     let pin = registered_fingerprint(params.http, &server, target, params.api_token).await;
     let pin = match pin {
         Ok(pin) => pin,
-        Err(_) if auto => return control.relay(&params.auth).await,
+        Err(_) if auto => return control.connect_relay_route(&params.auth, false).await,
         Err(error) => return Err(error),
     };
     if auto {
@@ -342,18 +333,7 @@ async fn connect_with_bridge_and_meshes_inner(
             if device.quic_port != 0 && !device.lan_ips.is_empty() {
                 tokio::time::sleep(RELAY_START_DELAY).await;
             }
-            match control.relay_transport().await {
-                Ok((conn, id)) => {
-                    // The relay can accept a leg before the target joins. Wait for the
-                    // target challenge while the direct routes remain in contention.
-                    let handshake = ClientAuthHandshake::start(&conn.connection).await?;
-                    Ok::<_, anyhow::Error>((conn, Some((id, handshake))))
-                }
-                Err(udp_err) => match control.tcp_relay_transport(pin).await {
-                    Ok(conn) => Ok((conn, None)),
-                    Err(_) => Err(udp_err),
-                },
-            }
+            control.ready_relay(Some(pin), false).await
         };
         let winner = {
             tokio::pin!(direct, relay);
@@ -363,11 +343,11 @@ async fn connect_with_bridge_and_meshes_inner(
                     Some((conn, invite)) => (conn, None, invite),
                     None => {
                         let (conn, relay_auth) = relay.await?;
-                        (conn, relay_auth, None)
+                        (conn, Some(relay_auth), None)
                     }
                 },
                 route = &mut relay => match route {
-                    Ok((conn, relay_auth)) => (conn, relay_auth, None),
+                    Ok((conn, relay_auth)) => (conn, Some(relay_auth), None),
                     Err(error) => {
                         let (conn, invite) = direct.await.ok_or(error)?;
                         (conn, None, invite)
@@ -383,7 +363,7 @@ async fn connect_with_bridge_and_meshes_inner(
                 &conn.connection,
                 Some(target),
                 credential,
-                Some(&id),
+                id.as_deref(),
                 None,
             )
             .await?;
@@ -453,6 +433,66 @@ struct PreflightOption {
     available: bool,
     target_addrs: Vec<String>,
 }
+
+// Short-lived routing hint only. It never stores credentials or authorizes a reconnect.
+static UDP_TIMEOUTS: std::sync::Mutex<Vec<(String, std::time::Instant)>> =
+    std::sync::Mutex::new(Vec::new());
+
+pub fn note_udp_relay_timeout(device: &str) {
+    let Ok(mut recent) = UDP_TIMEOUTS.lock() else { return };
+    recent.retain(|(id, when)| id != device && when.elapsed() < Duration::from_secs(300));
+    if recent.len() >= 64 { recent.remove(0); }
+    recent.push((device.to_owned(), std::time::Instant::now()));
+}
+
+fn prefer_tcp(device: &str) -> bool {
+    UDP_TIMEOUTS.lock().is_ok_and(|recent| recent.iter().any(|(id, when)| {
+        id == device && when.elapsed() < Duration::from_secs(300)
+    }))
+}
+
+// Compete only up to the target challenge. Never race passwords or approvals.
+// Dropping the losing future releases its transport, including the WS guard.
+async fn staggered<T>(
+    primary: impl std::future::Future<Output = Result<T>>,
+    backup: impl std::future::Future<Output = Result<T>>,
+    delay: Duration,
+) -> Result<T> {
+    tokio::pin!(primary, backup);
+    tokio::select! {
+        biased;
+        first = &mut primary => return match first {
+            Ok(value) => Ok(value),
+            Err(first) => backup.await.with_context(|| format!("首选线路失败（{first}），备用线路也失败")),
+        },
+        _ = tokio::time::sleep(delay) => {}
+    }
+    tokio::select! {
+        biased;
+        result = &mut primary => match result {
+            Ok(value) => Ok(value),
+            Err(err) => backup.await.with_context(|| format!("首选线路失败（{err}），备用线路也失败")),
+        },
+        result = &mut backup => match result {
+            Ok(value) => Ok(value),
+            Err(err) => primary.await.with_context(|| format!("备用线路失败（{err}），首选线路也失败")),
+        },
+    }
+}
+
+async fn race_relay<T>(
+    device: &str,
+    udp: impl std::future::Future<Output = Result<T>>,
+    tcp: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    if prefer_tcp(device) {
+        staggered(tcp, udp, Duration::from_millis(1200)).await
+    } else {
+        staggered(udp, tcp, Duration::from_millis(450)).await
+    }
+}
+
+type ReadyRelay = (RemoteConnection, (Option<String>, ClientAuthHandshake));
 
 impl ControlPlane<'_> {
     async fn direct_routes(
@@ -562,9 +602,45 @@ impl ControlPlane<'_> {
         Ok(result.options)
     }
 
-    async fn relay(&self, auth: &ClientAuthCredential) -> Result<RemoteConnection> {
-        let (conn, id) = self.relay_transport().await?;
-        authenticate(conn, self.client, self.target, auth, Some(&id), None).await
+    async fn connect_relay_route(
+        &self,
+        auth: &ClientAuthCredential,
+        tcp_only: bool,
+    ) -> Result<RemoteConnection> {
+        let (conn, (id, handshake)) = self.ready_relay(None, tcp_only).await?;
+        let credential = client_credential(self.client, conn.route, auth)?;
+        finish_client_auth(
+            handshake,
+            &conn.connection,
+            Some(self.target),
+            credential,
+            id.as_deref(),
+            None,
+        ).await?;
+        Ok(conn)
+    }
+
+    async fn ready_relay(&self, pin: Option<[u8; 32]>, tcp_only: bool) -> Result<ReadyRelay> {
+        let udp = async {
+            let (conn, id) = self.relay_transport().await?;
+            let handshake = ClientAuthHandshake::start(&conn.connection).await?;
+            Ok((conn, (Some(id), handshake)))
+        };
+        let tcp = async {
+            let pin = match pin {
+                Some(pin) => pin,
+                None => registered_fingerprint(self.http, self.server, self.target, self.token).await?,
+            };
+            let conn = self.tcp_relay_transport(pin).await?;
+            let handshake = ClientAuthHandshake::start(&conn.connection).await?;
+            Ok((conn, (None, handshake)))
+        };
+        timeout(Duration::from_secs(15), async {
+            if tcp_only {
+                return tcp.await;
+            }
+            race_relay(self.target, udp, tcp).await
+        }).await.context("公网中继握手超时，请检查节点和被控端网络")?
     }
 
     async fn relay_transport(&self) -> Result<(RemoteConnection, String)> {
@@ -1294,6 +1370,47 @@ impl ServerCertVerifier for PinnedCertificate {
 mod route_candidate_tests {
     use super::*;
     use miryn_proto::PlatformKind;
+
+    #[tokio::test]
+    async fn stalled_primary_does_not_block_backup() {
+        let result = timeout(Duration::from_secs(1), staggered(
+            std::future::pending::<Result<u8>>(), async { Ok(2) }, Duration::from_millis(10),
+        )).await.unwrap().unwrap();
+        assert_eq!(result, 2);
+    }
+
+    #[tokio::test]
+    async fn fast_primary_never_opens_backup_and_failure_skips_delay() {
+        let delay = Duration::from_secs(30);
+        let result = staggered(async { Ok(1) }, async { panic!("unexpected backup") }, delay).await;
+        assert_eq!(result.unwrap(), 1);
+        let result = timeout(Duration::from_secs(1), staggered(
+            async { bail!("offline") }, async { Ok(2) }, delay,
+        )).await.unwrap();
+        assert_eq!(result.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn backup_failure_preserves_primary() {
+        let result = staggered(
+            async { tokio::time::sleep(Duration::from_millis(20)).await; Ok(1) },
+            async { bail!("unavailable") }, Duration::ZERO,
+        ).await;
+        assert_eq!(result.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn timeout_hint_only_applies_to_affected_peer() {
+        let choose = |peer| race_relay(peer, async { Ok("udp") }, async { Ok("tcp") });
+        assert_eq!(choose("test-timeout-peer").await.unwrap(), "udp");
+        note_udp_relay_timeout("test-timeout-peer");
+        assert_eq!(choose("test-timeout-peer").await.unwrap(), "tcp");
+        assert_eq!(choose("test-another-peer").await.unwrap(), "udp");
+        let fallback = race_relay("test-timeout-peer", async { Ok("udp") }, async {
+            bail!("TCP unavailable")
+        }).await;
+        assert_eq!(fallback.unwrap(), "udp");
+    }
 
     #[test]
     fn collects_and_deduplicates_lan_mesh_and_public_ipv6_candidates() {

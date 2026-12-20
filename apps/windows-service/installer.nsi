@@ -1,7 +1,7 @@
 Unicode true
 RequestExecutionLevel admin
-Name "Miryn 1.3.1"
-OutFile "..\..\dist\windows\Miryn-v1.3.1-windows-x64-setup.exe"
+Name "Miryn 1.3.2"
+OutFile "..\..\dist\windows\Miryn-v1.3.2-windows-x64-setup.exe"
 Icon "..\desktop\src-tauri\icons\icon.ico"
 SetCompressor /SOLID lzma
 !include "LogicLib.nsh"
@@ -34,6 +34,7 @@ Section
   ReadRegStr $1 HKLM "${ARP}" "DisplayVersion"
   StrCmp $1 "1.3.0" upgrade
   StrCmp $1 "1.3.1" upgrade
+  StrCmp $1 "1.3.2" upgrade
   IfFileExists "$INSTDIR\." occupied
   ReadRegStr $0 HKLM "SYSTEM\CurrentControlSet\Services\MirynService" "ImagePath"
   StrCmp $0 "" fresh occupied
@@ -122,7 +123,7 @@ installed:
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   CreateShortcut "$SMPROGRAMS\Miryn.lnk" "$INSTDIR\Miryn.exe"
   WriteRegStr HKLM "${ARP}" "DisplayName" "Miryn Desktop and Service"
-  WriteRegStr HKLM "${ARP}" "DisplayVersion" "1.3.1"
+  WriteRegStr HKLM "${ARP}" "DisplayVersion" "1.3.2"
   WriteRegStr HKLM "${ARP}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegStr HKLM "${ARP}" "DisplayIcon" "$INSTDIR\Miryn.exe"
 SectionEnd

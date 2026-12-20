@@ -863,9 +863,10 @@ async fn start_desktop(
     }
     ensure!(session.is_none(), "请先断开当前桌面会话");
     if let Some(options) = bridge_options {
+        let standby = options.relay_plan();
         let (connection, record) = Box::pin(bridge::connect(state, device_id, options)).await?;
-        let remote = Box::pin(RemoteDesktop::start(
-            app,
+        let mut remote = Box::pin(RemoteDesktop::start(
+            app.clone(),
             connection,
             session_id,
             device_id.to_owned(),
@@ -880,6 +881,7 @@ async fn start_desktop(
             .await;
         ensure!(!state.is_locked().await, "桌面已锁定");
         ensure!(!remote.is_finished(), "桌面连接已结束");
+        remote.prepare_standby(app, standby);
         *session = Some(ActiveDesktop::Remote(remote));
         return Ok(telemetry);
     }
@@ -891,8 +893,8 @@ async fn start_desktop(
     if device.source == "server" {
         let connection = Box::pin(state.connect_to(device_id, access_key)).await?;
         let record = SavedDeviceRecord::new(device_id, Some(&device), device_id.into(), "auto");
-        let remote = Box::pin(RemoteDesktop::start(
-            app, connection, session_id, device.id, sharp, vdd, view_only,
+        let mut remote = Box::pin(RemoteDesktop::start(
+            app.clone(), connection, session_id, device.id, sharp, vdd, view_only,
         ))
         .await?;
         let telemetry = remote.telemetry()?;
@@ -901,6 +903,7 @@ async fn start_desktop(
             .await;
         ensure!(!state.is_locked().await, "桌面已锁定");
         ensure!(!remote.is_finished(), "桌面连接已结束");
+        remote.prepare_standby(app, Some(bridge::RelayPlan::local(state, access_key).await));
         *session = Some(ActiveDesktop::Remote(remote));
         return Ok(telemetry);
     }

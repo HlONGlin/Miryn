@@ -34,6 +34,7 @@ enum Mode {
     Netbird,
     Wireguard,
     ServerRelay,
+    TcpRelayOnly,
     IpDirect,
     EasytierPublicRoom,
     IrohP2p,
@@ -50,6 +51,7 @@ impl Mode {
             Self::Netbird => "netbird",
             Self::Wireguard => "wireguard",
             Self::ServerRelay => "server_relay",
+            Self::TcpRelayOnly => "tcp_relay_only",
             Self::IpDirect => "ip_direct",
             Self::EasytierPublicRoom => "easytier_public_room",
             Self::IrohP2p => "iroh_p2p",
@@ -66,6 +68,7 @@ impl Mode {
             Self::Netbird => BridgeMode::Mesh(MeshKind::NetBird),
             Self::Wireguard => BridgeMode::Mesh(MeshKind::WireGuard),
             Self::ServerRelay => BridgeMode::ServerRelay,
+            Self::TcpRelayOnly => BridgeMode::TcpRelayOnly,
             Self::IpDirect | Self::EasytierPublicRoom | Self::IrohP2p => return None,
         })
     }
@@ -127,6 +130,56 @@ pub struct ConnectOptions {
     target_input: Option<String>,
     #[serde(flatten)]
     auth: Auth,
+}
+
+// Only open a second transport during a password-authorized relay session.
+// Do not duplicate interactive approval or override an explicit single route.
+pub(crate) struct RelayPlan {
+    server: String,
+    token: Option<String>,
+    password: String,
+}
+
+impl ConnectOptions {
+    pub(crate) fn relay_plan(&self) -> Option<RelayPlan> {
+        if self.direct_target.is_some() || !matches!(self.bridge_mode, Mode::Auto | Mode::ServerRelay) {
+            return None;
+        }
+        let Auth::Password { password } = &self.auth else { return None };
+        Some(RelayPlan {
+            server: self.target_server_url.clone(),
+            token: self.api_token.clone(),
+            password: password.trim().to_owned(),
+        })
+    }
+}
+
+impl RelayPlan {
+    pub(crate) async fn local(state: &AppState, key: Option<&str>) -> Self {
+        let config = state.config().await;
+        Self {
+            server: config.server_url,
+            token: Some(config.api_token),
+            password: key.unwrap_or(&config.access_key).trim().to_owned(),
+        }
+    }
+
+    pub(crate) async fn prepare(
+        self, state: &AppState, target: &str, mode: BridgeMode,
+    ) -> Result<RemoteConnection> {
+        ensure!(!state.is_locked().await, "桌面已锁定");
+        let config = state.config().await;
+        connect_with_bridge(BridgeConnectParams {
+            http: &state.http,
+            server_url: &self.server,
+            client_id: &state.local_device_id,
+            target_code: target,
+            api_token: self.token.as_deref().or_else(|| node_token(&config, &self.server)),
+            mode,
+            target_addrs: Vec::new(),
+            auth: ClientAuthCredential::Password(self.password),
+        }).await
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -429,6 +482,22 @@ async fn probe(
         "节点返回了其他设备的记录"
     );
     filter_mesh_routes(&mut result.options, meshes);
+    if let Some(index) = result.options.iter().position(|row| row.mode == Mode::ServerRelay) {
+        let relay = &mut result.options[index];
+        relay.label = "公网中继 · UDP / TCP 自动选择".into();
+        if relay.available {
+            relay.reason = Some("UDP 握手缓慢时同时尝试 TCP，采用先收到被控端响应的线路".into());
+            result.options.push(OptionRow {
+                mode: Mode::TcpRelayOnly,
+                label: "仅 TCP 中继".into(),
+                available: true,
+                reason: Some("适合 UDP 经常中断的网络，需要节点支持 TCP/WebSocket 中继".into()),
+                recommended: false,
+                target_addrs: Vec::new(),
+                encrypted_tunnel: true,
+            });
+        }
+    }
     Ok(result)
 }
 

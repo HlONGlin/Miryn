@@ -1990,6 +1990,34 @@ async fn host_capabilities_enforce_disabled_streams() -> Result<()> {
     .await?
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn authenticated_standby_can_take_over_a_relay_desktop() -> Result<()> {
+    for (primary, backup) in [
+        (BridgeMode::UdpRelayOnly, BridgeMode::TcpRelayOnly),
+        (BridgeMode::TcpRelayOnly, BridgeMode::UdpRelayOnly),
+    ] {
+        timeout(Duration::from_secs(18), async {
+            let fixture = Fixture::launch(Route::Relay).await?;
+            let active = fixture.bridge(primary, password(KEY)).await?;
+            let (mut send, mut recv) = active.open_stream(STREAM_TAG_DESKTOP, 10).await?;
+            write_frame(&mut send, &ClientDesktopMsg::Start { sharp_444: true, vdd: false }).await?;
+            loop {
+                if matches!(read_frame::<_, HostDesktopMsg>(&mut recv).await?, HostDesktopMsg::Frame(_)) {
+                    break;
+                }
+            }
+            let spare = fixture.bridge(backup, password(KEY)).await?;
+            assert_ne!(active.route, spare.route);
+            active.close();
+            drop((send, recv));
+            desktop(&spare).await?;
+            spare.close();
+            Ok::<_, anyhow::Error>(())
+        }).await??;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn tcp_ws_relay_desktop_input_and_fallback() -> Result<()> {
     timeout(Duration::from_secs(20), async {
@@ -2012,6 +2040,12 @@ async fn tcp_ws_relay_desktop_input_and_fallback() -> Result<()> {
         desktop(&conn).await?;
         conn.close();
         timeout(Duration::from_secs(5), conn.wait_for_bridge_shutdown()).await?;
+
+        // Manual selection must skip UDP even while the UDP relay is healthy.
+        let forced = fixture.bridge(BridgeMode::TcpRelayOnly, password(KEY)).await?;
+        assert_eq!(forced.route, Route::TcpRelay);
+        forced.close();
+        timeout(Duration::from_secs(5), forced.wait_for_bridge_shutdown()).await?;
 
         // Close UDP QUIC relay so UDP 14433 is unreachable -> ServerRelay must seamlessly fall back to TCP/WS relay!
         fixture.relay.close();

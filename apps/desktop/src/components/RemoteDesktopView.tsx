@@ -40,7 +40,8 @@ export function RemoteDesktopView({ device, telemetry: initialTelemetry, viewOnl
   const [compatibility, setCompatibility] = useState(false);
   const [retry, setRetry] = useState(0);
   const sessionId = useMirynStore(state => state.activeSession?.sessionId);
-  const inputBlocked = viewOnly || localReadOnly || opts.privacy || remoteBlackout || waitingForVideo;
+  const [switching, setSwitching] = useState(false);
+  const inputBlocked = switching || viewOnly || localReadOnly || opts.privacy || remoteBlackout || waitingForVideo;
   const [zoom, setZoom] = useState<Zoom>('fit');
   const [clipboard, setClipboard] = useState(false);
   const [remoteCursor, setRemoteCursor] = useState('default');
@@ -77,6 +78,25 @@ export function RemoteDesktopView({ device, telemetry: initialTelemetry, viewOnl
     }
   }, []);
   const remote = isNative && device.source !== 'local' && device.source !== 'sample';
+  useEffect(() => {
+    if (!remote || !relay || !sessionId) return;
+    let active = true;
+    const listener = bridge.desktopSwitching(event => {
+      if (!active || event.sessionId !== sessionId || event.deviceId !== device.id) return;
+      setSwitching(event.value);
+      setWaitingForVideo(true);
+      if (!event.value) {
+        setMicOn(false);
+        setSelectedDisplay(undefined);
+        setSuperRes('native');
+        setWirelessDisplay(null);
+        setRemoteCursor('default');
+        setRetry(n => n + 1);
+      }
+    });
+    return () => { active = false; void listener.then(stop => stop()); };
+  }, [device.id, remote, relay, sessionId]);
+
   const stats = useInputStats(device.id, remote && (relay || opts.hud));
   const host = stats?.host;
   const protectedDesktop = !!(host?.osLocked || host?.sessionLocked || host?.privacy);
@@ -140,7 +160,7 @@ export function RemoteDesktopView({ device, telemetry: initialTelemetry, viewOnl
   }, []);
 
   useEffect(() => {
-    if (!remote) return;
+    if (!remote || switching) return;
     const preference = JSON.stringify([device.id, sessionId, preferH264, targetFps, retry, viewport]);
     if (lastPreference.current === preference) return;
     lastPreference.current = preference;
@@ -150,7 +170,7 @@ export function RemoteDesktopView({ device, telemetry: initialTelemetry, viewOnl
         notify(errorText(error));
       }
     });
-  }, [device.id, sessionId, remote, preferH264, targetFps, notify, retry, viewport]);
+  }, [device.id, sessionId, remote, preferH264, targetFps, notify, retry, viewport, switching]);
 
   useEffect(() => {
     const target = canvas.current;
@@ -161,7 +181,7 @@ export function RemoteDesktopView({ device, telemetry: initialTelemetry, viewOnl
       context.clearRect(0, 0, target.width, target.height);
       return;
     }
-    if (isAndroid && !foreground) return;
+    if (switching || (isAndroid && !foreground)) return;
     let active = true;
     let disposeChannel: (() => void) | undefined;
     let disposeTelemetry: (() => void) | undefined;
@@ -312,7 +332,7 @@ export function RemoteDesktopView({ device, telemetry: initialTelemetry, viewOnl
       disposeTelemetry?.();
       renderer.dispose();
     };
-  }, [device.id, device.osType, opts.privacy, notify, remote, foreground, sessionId, compatibility, recoverVideo, retry]);
+  }, [device.id, device.osType, opts.privacy, notify, remote, foreground, sessionId, compatibility, recoverVideo, retry, switching]);
 
   useEffect(() => {
     const target = canvas.current;
@@ -746,7 +766,10 @@ export function RemoteDesktopView({ device, telemetry: initialTelemetry, viewOnl
             )}
               {touch.cursor && touchMode === 'trackpad' && !inputBlocked && <span className="remote-touch-cursor" aria-hidden
                 style={{ left: touch.cursor.x, top: touch.cursor.y }} />}
-              {remote && (remoteBlackout || waitingForVideo) && !opts.privacy && (
+              {switching && <div className="rd-remote-lock-banner" role="status">
+                <div>正在切换中继线路，画面恢复后可继续操作</div>
+              </div>}
+              {remote && !switching && (remoteBlackout || waitingForVideo) && !opts.privacy && (
                 <div className="rd-remote-lock-banner" role="status" aria-live="polite">
                   <Lock size={18} />
                   <div>
